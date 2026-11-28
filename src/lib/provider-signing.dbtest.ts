@@ -963,11 +963,13 @@ for (const firstMethod of ["simple", "certificate"] as const) {
         ...mixedOptIn(draft, bound ? secondPin : undefined),
         mode: "each-signer-chooses" as const,
       };
+      setEnv({ MIXED_SIGNING_V3_ISSUANCE: "on" });
       await assert.rejects(
         sendMixed(draft, { mixedSigning: opts, signatureLevel: "advanced" }),
-        EnvelopeMutationError,
+        /Omit signatureLevel/,
       );
       await sendMixed(draft, { mixedSigning: opts });
+      setEnv({ MIXED_SIGNING_V3_ISSUANCE: "off" });
       const issued = await mixedStatus(draft);
       assert.equal(issued.mixed_signing_policy?.version, 3);
       assert.deepEqual(await invitations(), [providerEmail]);
@@ -1503,7 +1505,7 @@ async function testMixedApi(choice: boolean) {
   const other = await createDraft();
   const { provider, customer, account, env, providerEmail } =
     await trustedMixedFixture(seed);
-  setEnv(env);
+  setEnv({ ...env, MIXED_SIGNING_V3_ISSUANCE: "off" });
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier.startsWith("@/"))
@@ -1731,8 +1733,28 @@ async function testMixedApi(choice: boolean) {
     }
     assert.deepEqual(await invitations(), []);
     const idem = `mixed-${seed.userId}`;
+    if (choice) {
+      for (const setting of [undefined, "off", "ON"]) {
+        setEnv({ MIXED_SIGNING_V3_ISSUANCE: setting });
+        const blocked = await sendRequest(write, body, idem);
+        assert.equal(blocked.status, 503);
+        assert.match((await blocked.json()).error.message, /v3.*disabled/);
+        assert.equal(blocked.headers.get("Idempotent-Replayed"), null);
+      }
+      const unchanged = await database.query(
+        "SELECT status, mixed_signing_policy FROM envelopes WHERE id=$1",
+        [draft.id],
+      );
+      assert.deepEqual(unchanged.rows[0], {
+        status: "draft",
+        mixed_signing_policy: null,
+      });
+      assert.deepEqual(await invitations(), []);
+      setEnv({ MIXED_SIGNING_V3_ISSUANCE: "on" });
+    }
     const sent = await sendRequest(write, body, idem);
     assert.equal(sent.status, 200, await sent.clone().text());
+    setEnv({ MIXED_SIGNING_V3_ISSUANCE: "off" });
     const snapshot = (await sent.json()) as {
       delivery: string;
       signatureLevel: string;
@@ -1750,6 +1772,19 @@ async function testMixedApi(choice: boolean) {
     assert.equal(replay.status, 200);
     assert.equal(replay.headers.get("Idempotent-Replayed"), "true");
     assert.deepEqual(await replay.json(), snapshot);
+    if (choice) {
+      // Simulate a committed send whose response was not saved yet.
+      const unrecorded = await database.query(
+        `UPDATE api_idempotency SET status_code=NULL, response=NULL
+         WHERE api_key_id=$1 AND idempotency_key=$2 AND resource_id=$3`,
+        [keys[0], idem, draft.id],
+      );
+      assert.equal(unrecorded.rowCount, 1);
+      const recovered = await sendRequest(write, body, idem);
+      assert.equal(recovered.status, 200);
+      assert.equal(recovered.headers.get("Idempotent-Replayed"), "true");
+      assert.deepEqual(await recovered.json(), snapshot);
+    }
     assert.equal(
       (await sendRequest(write, { ...body, signatureLevel: "advanced" }, idem))
         .status,
@@ -1832,7 +1867,10 @@ async function testMixedApi(choice: boolean) {
       "DELETE FROM api_idempotency WHERE api_key_id=ANY($1)",
       [keys],
     );
-    setEnv(Object.fromEntries(Object.keys(env).map((key) => [key, undefined])));
+    setEnv({
+      ...Object.fromEntries(Object.keys(env).map((key) => [key, undefined])),
+      MIXED_SIGNING_V3_ISSUANCE: undefined,
+    });
   }
 }
 

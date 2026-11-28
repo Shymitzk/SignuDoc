@@ -587,9 +587,11 @@ export function ReviewShell({
                         <option lang={mixedLocale} value="mixed-required">
                           {t(mixedLocale, "review.mixedRequired")}
                         </option>
-                        <option lang={mixedLocale} value="mixed-choice">
-                          {t(mixedLocale, "review.mixedOptIn")}
-                        </option>
+                        {record.mixedSigningV3IssuanceEnabled ? (
+                          <option lang={mixedLocale} value="mixed-choice">
+                            {t(mixedLocale, "review.mixedOptIn")}
+                          </option>
+                        ) : null}
                       </>
                     ) : null}
                   </select>

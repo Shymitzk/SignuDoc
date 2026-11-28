@@ -311,7 +311,7 @@ export function buildOpenApiDocument(
               type: "string",
               const: "each-signer-chooses",
               description:
-                "Opt in to explicit signing-time choice for both parties. Once a signer starts AutoFirma, that turn cannot switch to simple signing.",
+                "Opt in to explicit signing-time choice for both parties. New v3 sends require MIXED_SIGNING_V3_ISSUANCE=on on the install. Once a signer starts AutoFirma, that turn cannot switch to simple signing.",
             },
             providerSignerId: {
               type: "string",
@@ -700,6 +700,11 @@ export function buildOpenApiDocument(
             "413": errorResponse,
             "422": errorResponse,
             ...emailErrors,
+            "503": {
+              ...errorResponse,
+              description:
+                "Nothing was sent: email is not set up or new mixed signing v3 sends are disabled.",
+            },
           },
           summary: "Send a draft",
         },

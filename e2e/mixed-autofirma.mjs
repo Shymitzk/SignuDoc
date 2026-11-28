@@ -239,7 +239,7 @@ async function createDraft(userId, title, customer) {
     },
     db,
   );
-  return { id, firstId: signers[0].id };
+  return { id, firstId: signers[0].id, secondId: signers[1].id };
 }
 
 async function invitation(to, title) {
@@ -313,14 +313,15 @@ try {
     ])
   ).rows[0];
   await stop();
-  await start({
+  const providerEnv = {
     SIGNING_PROVIDER: "autofirma",
     AUTOFIRMA_TEST_CERT_SHA256: hash(cert.leaf),
     MIXED_SIGNING_PROVIDER_USER_ID: userId,
     MIXED_CERTIFICATE_OPENSSL_PATH: cert.executable,
     MIXED_CERTIFICATE_TRUST_ROOTS_PATH: join(dir, "ca.pem"),
     MIXED_CERTIFICATE_CRLS_PATH: join(dir, "ca.crl"),
-  });
+  };
+  await start({ ...providerEnv, MIXED_SIGNING_V3_ISSUANCE: "on" });
   // Only the actual desktop process is simulated. The PDF and detached CMS
   // go through the real Next routes, signature verification and PostgreSQL.
   await page.exposeFunction("testCms", (digest) => {
@@ -345,7 +346,11 @@ try {
   for (const choice of [true, false]) {
     const title = `Mixed browser ${choice ? "choice" : "required"}`;
     const customer = `${choice ? "choice" : "required"}@example.test`;
-    const { id, firstId } = await createDraft(userId, title, customer);
+    const { id, firstId, secondId } = await createDraft(
+      userId,
+      title,
+      customer,
+    );
     const state = async () =>
       (
         await db.query(
@@ -362,7 +367,22 @@ try {
     ).toHaveCount(1);
     await expect(
       picker.getByRole("option", { name: /Let each signer choose/ }),
-    ).toHaveCount(1);
+    ).toHaveCount(choice ? 1 : 0);
+    if (!choice) {
+      // A stale page cannot issue v3 after the switch is off.
+      const blocked = await page.request.post(`/api/envelopes/${id}/send`, {
+        data: {
+          permittedUseConfirmed: true,
+          mixedSigning: {
+            mode: "each-signer-chooses",
+            providerSignerId: firstId,
+            customerSignerId: secondId,
+          },
+        },
+      });
+      expect(blocked.status()).toBe(503);
+      expect((await blocked.json()).error).toMatch(/v3.*disabled/);
+    }
     await picker.selectOption(choice ? "mixed-choice" : "mixed-required");
     await page
       .getByRole("button", { name: "Send envelope", exact: true })
@@ -391,6 +411,10 @@ try {
       )
     ).rows[0].policy;
     expect(policy.version).toBe(choice ? 3 : 2);
+    if (choice) {
+      await stop();
+      await start({ ...providerEnv, MIXED_SIGNING_V3_ISSUANCE: "off" });
+    }
     const firstLink = await invitation(owner, title);
     const mobile = await browser.newContext({
       ...devices["iPhone 13"],
@@ -466,11 +490,9 @@ try {
     });
     await open.click();
     await expect(
-      page
-        .getByRole("alert")
-        .filter({
-          hasText: choice ? "Signing was canceled" : "La firma se canceló",
-        }),
+      page.getByRole("alert").filter({
+        hasText: choice ? "Signing was canceled" : "La firma se canceló",
+      }),
     ).toBeVisible();
     const retryDialog = await openFinish(mobilePage, firstLink, false);
     await expect(
@@ -505,8 +527,17 @@ try {
         .status,
     ).toBe("completed");
     await customerCtx.close();
+    await page.goto(`/envelopes/${id}`);
+    await expect(
+      page.getByText(
+        choice
+          ? "Mixed signatures: each signer chooses how to sign"
+          : "Mixed signatures: first signer uses AutoFirma; second signer chooses how to sign",
+        { exact: true },
+      ),
+    ).toBeVisible();
     console.log(
-      `OK policy v${policy.version}: web send, mobile refusal without fixation, desktop AutoFirma and mobile simple second turn`,
+      `OK policy v${policy.version}: ${choice ? "issued on and completed after switching off" : "v3 hidden and rejected; v2 sent and completed with v3 off"}; mobile refusal without fixation, simulated desktop AutoFirma and mobile simple second turn`,
     );
   }
 } finally {

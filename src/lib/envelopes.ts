@@ -410,6 +410,7 @@ export type ReviewEnvelopeData = {
    */
   signingProvider: { name: string; advancedOnly?: boolean } | null;
   mixedSigningAvailable?: boolean;
+  mixedSigningV3IssuanceEnabled: boolean;
   copyRecipients: readonly CopyRecipientRecord[];
   disabledReason: string | null;
   envelopeId: string;
@@ -2660,6 +2661,12 @@ export async function getPrepareEnvelopeDataForUser(
   };
 }
 
+// Gate only the issuance of new v3 policies. Existing envelopes use the
+// policy persisted at send time, regardless of the current switch.
+function mixedSigningV3IssuanceEnabled(): boolean {
+  return process.env.MIXED_SIGNING_V3_ISSUANCE === "on";
+}
+
 export async function getReviewEnvelopeDataForUser(
   userId: string,
   envelopeId: string,
@@ -2706,6 +2713,7 @@ export async function getReviewEnvelopeDataForUser(
     defaultLanguage:
       (await readStoredSettings(database))?.signerLanguage ?? "en",
     canSend: !isEmpty && !disabledReason,
+    mixedSigningV3IssuanceEnabled: mixedSigningV3IssuanceEnabled(),
     mixedSigningAvailable:
       Boolean(
         permittedMixedAccount?.verified &&
@@ -2874,6 +2882,18 @@ export async function sendDraftEnvelope(
 
   if (envelope.status !== "draft") {
     throw new EnvelopeMutationError("Only draft envelopes can be sent.", 409);
+  }
+
+  // The API checks this inside the idempotent operation, so replay/recovery
+  // of a confirmed send still works. A 503 does not consume a new key.
+  if (
+    input.mixedSigning?.mode === "each-signer-chooses" &&
+    !mixedSigningV3IssuanceEnabled()
+  ) {
+    throw new EnvelopeMutationError(
+      "Sending envelopes where each signer chooses their method (mixed signing v3) is disabled on this install.",
+      503,
+    );
   }
 
   const checkedParties = await readDraftParties(envelopeId, database);
