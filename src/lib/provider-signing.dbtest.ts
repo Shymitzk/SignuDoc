@@ -1006,6 +1006,51 @@ for (const firstMethod of ["simple", "certificate"] as const) {
           SigningMutationError,
         );
         if (secondMethod === "simple") {
+          const certificateInput = {
+            ...firstFields,
+            mixedSigningMethod: "certificate",
+          };
+          const certificateOptions = {
+            ...options,
+            authenticatedAccountFor: async () => account,
+          };
+          await assert.rejects(
+            startProviderSigning(first, certificateInput, {
+              ...certificateOptions,
+              browserHeaders: new Headers({
+                "user-agent":
+                  "Mozilla/5.0 (Linux; Android 14) Chrome/150.0 Mobile",
+              }),
+            }),
+            /same link from your email/,
+          );
+          await assert.rejects(
+            startProviderSigning(first, certificateInput, {
+              ...certificateOptions,
+              env: { ...process.env, MIXED_CERTIFICATE_CRLS_PATH: undefined },
+            }),
+            /AutoFirma is unavailable/,
+          );
+          await assert.rejects(
+            startProviderSigning(first, certificateInput, {
+              ...certificateOptions,
+              env: {
+                ...process.env,
+                APP_URL: undefined,
+                BETTER_AUTH_URL: undefined,
+              },
+            }),
+            /APP_URL/,
+          );
+          assert.deepEqual(await sessionStates(draft.envelopeId), []);
+          const afterFailure = await getSigningPayloadForToken(first, {
+            database,
+          });
+          assert.equal(afterFailure.state, "ready");
+          assert.equal(
+            afterFailure.mixedSignerChoice?.certificateSelected,
+            false,
+          );
           const unusableStorage: StorageService = {
             ...storageService,
             async putObject(input) {
@@ -1014,6 +1059,22 @@ for (const firstMethod of ["simple", "certificate"] as const) {
               return storageService.putObject(input);
             },
           };
+          await assert.rejects(
+            startProviderSigning(first, certificateInput, {
+              ...certificateOptions,
+              storageService: unusableStorage,
+            }),
+            /Synthetic first revision write failure/,
+          );
+          const afterWriteFailure = await getSigningPayloadForToken(first, {
+            database,
+          });
+          assert.equal(afterWriteFailure.state, "ready");
+          assert.equal(
+            afterWriteFailure.mixedSignerChoice?.certificateSelected,
+            false,
+          );
+          assert.deepEqual(await sessionStates(draft.envelopeId), []);
           await assert.rejects(
             submitSigningForToken(first, firstInput, {
               ...options,

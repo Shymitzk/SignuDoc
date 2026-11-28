@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
@@ -233,6 +234,57 @@ function verifyWithOpenSsl(executable: string, args: string[], leaf: string) {
   });
 }
 
+async function loadMixedCertificateConfiguration(env: EnvSource) {
+  const executable = localPath(readEnv(env, "MIXED_CERTIFICATE_OPENSSL_PATH"));
+  const rootsPath = localPath(
+    readEnv(env, "MIXED_CERTIFICATE_TRUST_ROOTS_PATH"),
+  );
+  const intermediatesPath = readEnv(
+    env,
+    "MIXED_CERTIFICATE_INTERMEDIATES_PATH",
+  );
+  const crlsPath = localPath(readEnv(env, "MIXED_CERTIFICATE_CRLS_PATH"));
+  const [roots, intermediates, crls] = await Promise.all([
+    readPemBundle(rootsPath, "CERTIFICATE"),
+    intermediatesPath
+      ? readPemBundle(localPath(intermediatesPath), "CERTIFICATE")
+      : [],
+    readPemBundle(crlsPath, "X509 CRL"),
+    access(executable, constants.X_OK),
+  ]);
+  requireValid(roots.length === 1 && intermediates.length <= 1);
+  const root = parseCertificate(roots[0]!);
+  assertCertificateUse(root, true);
+  requireValid(isSelfSigned(root));
+
+  const intermediate = intermediates[0] && parseCertificate(intermediates[0]);
+  if (intermediate) {
+    assertCertificateUse(intermediate, true);
+    requireValid(
+      !intermediate.subjectName.equals(root.subjectName) &&
+        !isSelfSigned(intermediate) &&
+        issuedBy(intermediate, root),
+    );
+  }
+  const now = Date.now();
+  const lists = crls.map((der) => readCurrentCrl(der, now));
+  const issuers = intermediate ? [root, intermediate] : [root];
+  requireValid(lists.length === issuers.length);
+  for (const issuer of issuers) {
+    requireValid(
+      lists.filter((list) => list.issuer.equals(issuer.subjectName)).length ===
+        1,
+    );
+  }
+  return { executable, root, intermediate, lists, now };
+}
+
+/** Checks operator-supplied prerequisites before the certificate choice is fixed.
+ * Leaf identity, chain and revocation are still verified on return. */
+export async function assertMixedCertificateConfiguration(env: EnvSource) {
+  await loadMixedCertificateConfiguration(env);
+}
+
 /**
  * Call with the leaf from checkSignerSignature and the SHA-256 of the public
  * certificate's DER (64 hex digits), bound to the invitation before sending.
@@ -259,39 +311,9 @@ export async function assertMixedCustomerCertificate(
     requireValid(leaf.fingerprint === pin.toLowerCase() && !isSelfSigned(leaf));
     assertCertificateUse(leaf, false);
 
-    const executable = localPath(
-      readEnv(env, "MIXED_CERTIFICATE_OPENSSL_PATH"),
-    );
-    const rootsPath = localPath(
-      readEnv(env, "MIXED_CERTIFICATE_TRUST_ROOTS_PATH"),
-    );
-    const intermediatesPath = readEnv(
-      env,
-      "MIXED_CERTIFICATE_INTERMEDIATES_PATH",
-    );
-    const crlsPath = localPath(readEnv(env, "MIXED_CERTIFICATE_CRLS_PATH"));
-    const [roots, intermediates, crls] = await Promise.all([
-      readPemBundle(rootsPath, "CERTIFICATE"),
-      intermediatesPath
-        ? readPemBundle(localPath(intermediatesPath), "CERTIFICATE")
-        : [],
-      readPemBundle(crlsPath, "X509 CRL"),
-    ]);
-    requireValid(roots.length === 1 && intermediates.length <= 1);
-    const root = parseCertificate(roots[0]!);
-    assertCertificateUse(root, true);
-    requireValid(isSelfSigned(root));
-
-    const intermediate = intermediates[0] && parseCertificate(intermediates[0]);
-    if (intermediate) {
-      assertCertificateUse(intermediate, true);
-      requireValid(
-        !intermediate.subjectName.equals(root.subjectName) &&
-          !isSelfSigned(intermediate) &&
-          issuedBy(intermediate, root) &&
-          !issuedBy(leaf, root),
-      );
-    }
+    const { executable, root, intermediate, lists, now } =
+      await loadMixedCertificateConfiguration(env);
+    if (intermediate) requireValid(!issuedBy(leaf, root));
     requireValid(issuedBy(leaf, intermediate ?? root));
     const targets = intermediate
       ? [
@@ -299,8 +321,6 @@ export async function assertMixedCustomerCertificate(
           { target: leaf, issuer: intermediate },
         ]
       : [{ target: leaf, issuer: root }];
-    requireValid(crls.length === targets.length);
-
     // Give OpenSSL exactly the material just checked, even if the operator
     // replaces the source bundle concurrently. The customer's leaf uses stdin.
     const dir = await mkdtemp(join(tmpdir(), "signudoc-mixed-cert-"));
@@ -313,8 +333,6 @@ export async function assertMixedCustomerCertificate(
         await writeFile(chain, toPem("CERTIFICATE", intermediate.der), {
           mode: 0o600,
         });
-      const now = Date.now();
-      const lists = crls.map((der) => readCurrentCrl(der, now));
       // Each invocation checks revocation and validates the chain to the root,
       // but -crl_check checks only the supplied target, never the trust anchor.
       // OpenSSL also enforces the signed CRL issuer, scope and distribution point.

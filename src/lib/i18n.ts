@@ -326,6 +326,10 @@ export const en = {
   "finishDialog.finishSigning": "Finish signing",
   "finishDialog.meaningOfSignature": "Meaning of your signature",
   "finishDialog.password": "Password",
+  "autofirma.compatibleDevice":
+    "To sign with AutoFirma, open the same link from your email in Chrome or Edge on a Windows computer with AutoFirma installed.",
+  "autofirma.notReady":
+    "AutoFirma is unavailable on this installation. Contact the sender or try again later.",
   "mixed.choose": "Choose how to sign",
   "mixed.simple": "Simple electronic signature (without your own certificate)",
   "mixed.certificate": "Digital certificate with AutoFirma",
@@ -343,6 +347,11 @@ export const en = {
     "Once you continue with AutoFirma, you cannot switch this turn to simple signing.",
   "mixed.accountRequired":
     "Sign in to the authorized account in this browser before signing.",
+  "review.mixedRequired": "Mixed signing: first signer must use AutoFirma",
+  "review.mixedRequiredOrder":
+    "{first} must sign with AutoFirma first. Once that signature is accepted, {second} is invited and chooses how to sign.",
+  "review.mixedRequiredSummary":
+    "Mixed signing: the first signer must use AutoFirma; the second signer chooses how to sign.",
   "review.mixedOptIn": "Let each signer choose how to sign",
   "review.mixedOrder":
     "{first} signs first. Once that signature is accepted, {second} is invited and chooses how to sign.",
@@ -862,6 +871,10 @@ export const es: Partial<Record<SignerMessageKey, Message>> = {
   "finishDialog.qualified":
     "Este documento pide una firma electrónica cualificada, hecha con un certificado a su nombre.",
   "finishDialog.title": "¿Terminar de firmar?",
+  "autofirma.compatibleDevice":
+    "Para firmar con AutoFirma, abre el mismo enlace de tu correo en Chrome o Edge en un ordenador Windows con AutoFirma instalada.",
+  "autofirma.notReady":
+    "AutoFirma no está disponible en esta instalación. Contacta con el remitente o inténtalo más tarde.",
   "mixed.choose": "Elige cómo quieres firmar",
   "mixed.simple": "Firma electrónica simple (sin certificado propio)",
   "mixed.certificate": "Certificado digital con AutoFirma",
@@ -880,6 +893,12 @@ export const es: Partial<Record<SignerMessageKey, Message>> = {
     "Una vez que continúes con AutoFirma, no podrás cambiar este turno a firma simple.",
   "mixed.accountRequired":
     "Inicia sesión con la cuenta autorizada en este navegador antes de firmar.",
+  "review.mixedRequired":
+    "Firma mixta: AutoFirma obligatoria para el primer firmante",
+  "review.mixedRequiredOrder":
+    "{first} debe firmar primero con AutoFirma. Solo cuando se acepte su firma, se invitará a {second} para que elija cómo firmar.",
+  "review.mixedRequiredSummary":
+    "Firma mixta: AutoFirma es obligatoria para el primer firmante; el segundo elige cómo firmar.",
   "review.mixedOptIn": "Dejar que cada firmante elija cómo firmar",
   "review.mixedOrder":
     "{first} firma primero. Solo cuando se acepte su firma, se invitará a {second} para que elija cómo firmar.",

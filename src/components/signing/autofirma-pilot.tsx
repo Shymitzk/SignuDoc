@@ -10,6 +10,13 @@ import {
   parseAutoFirmaChallenge,
 } from "@/lib/autofirma";
 
+import { t } from "@/lib/i18n";
+
+import {
+  canUseAutoFirmaHere,
+  useAutoFirmaDesktop,
+} from "./use-autofirma-desktop";
+
 type AutoScript = {
   cargarAppAfirma(): void;
   setPortRange(min: number, max: number): void;
@@ -29,6 +36,7 @@ export function AutoFirmaPilot({ locale }: { locale: "en" | "es" }) {
     "No se pudo completar la firma. Vuelve a abrir el enlace del correo para reintentarlo.",
     "The signature could not be completed. Open the email link again to retry.",
   );
+  const compatibleDesktop = useAutoFirmaDesktop();
   const [scriptReady, setScriptReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -75,13 +83,8 @@ export function AutoFirmaPilot({ locale }: { locale: "en" | "es" }) {
       return;
     }
 
-    if (!navigator.userAgent.includes("Windows") || !window.WebSocket) {
-      setMessage(
-        messageFor(
-          "Para esta prueba, abre el enlace en Chrome o Edge en Windows.",
-          "For this pilot, open the link in Chrome or Edge on Windows.",
-        ),
-      );
+    if (!canUseAutoFirmaHere()) {
+      setMessage(t(locale, "autofirma.compatibleDevice"));
       return;
     }
 
@@ -118,22 +121,27 @@ export function AutoFirmaPilot({ locale }: { locale: "en" | "es" }) {
       lang={locale}
       className="mx-auto grid min-h-dvh max-w-xl content-center gap-5 px-6 py-12"
     >
-      <Script
-        src={AUTOFIRMA_SCRIPT_PATH}
-        strategy="afterInteractive"
-        onReady={() => setScriptReady(true)}
-        onError={() =>
-          setMessage(
-            messageFor(
-              "El componente de AutoFirma no está disponible en esta instalación.",
-              "The AutoFirma component is not available on this installation.",
-            ),
-          )
-        }
-      />
+      {compatibleDesktop === true ? (
+        <Script
+          src={AUTOFIRMA_SCRIPT_PATH}
+          strategy="afterInteractive"
+          onReady={() => setScriptReady(true)}
+          onError={() =>
+            setMessage(
+              messageFor(
+                "El componente de AutoFirma no está disponible en esta instalación.",
+                "The AutoFirma component is not available on this installation.",
+              ),
+            )
+          }
+        />
+      ) : null}
       <h1 className="text-2xl font-bold">
         {messageFor("Firma con AutoFirma", "Sign with AutoFirma")}
       </h1>
+      {compatibleDesktop === false ? (
+        <p>{t(locale, "autofirma.compatibleDevice")}</p>
+      ) : null}
       <p>
         {messageFor(
           "Abre AutoFirma en este ordenador, selecciona tu certificado y confirma la firma. Tu clave privada permanece en el dispositivo.",
@@ -141,7 +149,11 @@ export function AutoFirmaPilot({ locale }: { locale: "en" | "es" }) {
         )}
       </p>
       <div>
-        <Button disabled={!scriptReady || busy} onClick={sign} type="button">
+        <Button
+          disabled={compatibleDesktop !== true || !scriptReady || busy}
+          onClick={sign}
+          type="button"
+        >
           {busy
             ? messageFor("Esperando la firma…", "Waiting for signature…")
             : messageFor("Abrir AutoFirma", "Open AutoFirma")}

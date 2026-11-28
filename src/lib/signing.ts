@@ -2472,6 +2472,9 @@ export async function getSigningPayloadForToken(
       (context.mixedSigning?.role !== "customer" ||
         context.mixedSigning.policy.customerCertificateSha256)
         ? {
+            ...(context.envelope.signatureProvider === "autofirma"
+              ? { autoFirma: true }
+              : {}),
             level: context.envelope.signatureLevel,
             providerName:
               signingProviderById(context.envelope.signatureProvider ?? "")

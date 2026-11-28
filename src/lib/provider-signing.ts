@@ -1,6 +1,15 @@
 import { createHash, randomBytes } from "node:crypto";
 
-import { autoFirmaCertificateFingerprint } from "./autofirma.ts";
+import { constants } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import { join } from "node:path";
+
+import {
+  AUTOFIRMA_SCRIPT_PATH,
+  autoFirmaCertificateFingerprint,
+  isAutoFirmaDesktop,
+} from "./autofirma.ts";
+import { t } from "./i18n.ts";
 import {
   allowMixedSigningWrites,
   type MixedSigningAccountSession,
@@ -12,7 +21,10 @@ import {
   type DbExecutor,
   type DbPool,
 } from "./db/connection.ts";
-import { assertMixedCustomerCertificate } from "./services/mixed-certificate-policy.ts";
+import {
+  assertMixedCertificateConfiguration,
+  assertMixedCustomerCertificate,
+} from "./services/mixed-certificate-policy.ts";
 import { findSignatures, fillSignature } from "./services/pdf-incremental.ts";
 import {
   prepareRevisionZero,
@@ -161,6 +173,7 @@ export async function startProviderSigning(
     database = getDb(),
     env = process.env,
     language = null,
+    browserHeaders,
     storageService = createStorageService(),
     verifiedMethods = [],
   }: {
@@ -168,6 +181,8 @@ export async function startProviderSigning(
     database?: DbPool;
     env?: EnvSource;
     language?: string | null;
+    /** Provided by the web start route; not an identity check. */
+    browserHeaders?: Headers;
     storageService?: StorageService;
     verifiedMethods?: readonly SignerCheckMethod[];
   } = {},
@@ -209,19 +224,38 @@ export async function startProviderSigning(
     );
   }
 
-  // Keep the explicit certificate decision even if AutoFirma fails, its
-  // session expires, or retention later removes the session. The simple path
-  // checks this decision under the same envelope lock before committing.
-  if (context.mixedSigning?.policy.version === 3) {
-    await withTransaction(async (tx) => {
-      await lockMixedSigningBase(tx, token, context, storageService);
-      await assertMixedFirstSignerAccount(context, mixedAccount, tx, env, true);
-      await allowMixedSigningWrites(tx, 3);
-      await tx.query(
-        `UPDATE signers SET mixed_certificate_selected = true WHERE id = $1`,
-        [context.signer.id],
+  const locale = context.signer.language ?? (language === "es" ? "es" : "en");
+  if (provider.id === "autofirma" && browserHeaders) {
+    if (
+      !isAutoFirmaDesktop(
+        browserHeaders.get("user-agent") ?? "",
+        browserHeaders.get("sec-ch-ua-mobile") === "?1",
+      )
+    ) {
+      throw new SigningMutationError(
+        t(locale, "autofirma.compatibleDevice"),
+        400,
       );
-    }, database);
+    }
+    const scriptPath = join(process.cwd(), "public", AUTOFIRMA_SCRIPT_PATH);
+    const script = await stat(scriptPath).catch(() => null);
+    if (
+      !script?.isFile() ||
+      script.size === 0 ||
+      !(await access(scriptPath, constants.R_OK).then(
+        () => true,
+        () => false,
+      ))
+    ) {
+      throw new SigningMutationError(t(locale, "autofirma.notReady"), 503);
+    }
+  }
+  if (context.mixedSigning?.policy.version === 3) {
+    try {
+      await assertMixedCertificateConfiguration(env);
+    } catch {
+      throw new SigningMutationError(t(locale, "autofirma.notReady"), 503);
+    }
   }
 
   const returnUrl = returnUrlFor(env);
@@ -388,6 +422,14 @@ export async function startProviderSigning(
             tx,
             context.mixedSigning!.policy.version,
           );
+          // Commit the choice and session together, after server preflight.
+          // After handoff, failure, cancellation and expiry never undo it.
+          if (context.mixedSigning!.policy.version === 3) {
+            await tx.query(
+              `UPDATE signers SET mixed_certificate_selected = true WHERE id = $1`,
+              [signer.id],
+            );
+          }
           return saveSession(tx);
         }, database)
       : await saveSession(database);

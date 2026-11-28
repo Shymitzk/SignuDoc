@@ -4,6 +4,16 @@ export const AUTOFIRMA_PATH = "/sign/autofirma";
 export const AUTOFIRMA_SCRIPT_PATH = "/vendor/autofirma/autoscript.js";
 export const AUTOFIRMA_PORTS = [56080, 56081, 56082, 56083, 56084] as const;
 
+/** Platform compatibility only: the user agent is not proof of identity. */
+export function isAutoFirmaDesktop(userAgent: string, mobile = false): boolean {
+  return (
+    !mobile &&
+    /\bWindows NT\b/i.test(userAgent) &&
+    /\bChrome\/[\d.]+/i.test(userAgent) &&
+    !/\b(?:Mobile|Android|Windows Phone|OPR|SamsungBrowser)\b/i.test(userAgent)
+  );
+}
+
 const statePattern = /^[A-Za-z0-9_-]{32}$/;
 const digestPattern = /^[A-Za-z0-9+/]{43}=$/;
 const sha256Pattern = /^[a-f0-9]{64}$/;

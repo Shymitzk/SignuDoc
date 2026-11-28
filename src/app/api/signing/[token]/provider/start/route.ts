@@ -62,6 +62,7 @@ export async function POST(
   try {
     const { redirectUrl } = await startProviderSigning(token, body, {
       authenticatedAccountFor: () => mixedSigningAccountForRequest(request),
+      browserHeaders: request.headers,
       database: getDb(),
       language: request.headers.get("accept-language")?.slice(0, 2) ?? null,
       verifiedMethods: verifiedMethodsForRequest(token, request),

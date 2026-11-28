@@ -107,11 +107,14 @@ export function ReviewShell({
   const [reminderDays, setReminderDays] = useState<number | null>(
     DEFAULT_ENVELOPE_REMINDER_DAYS,
   );
-  const [signatureMode, setSignatureMode] = useState<SignatureLevel | "mixed">(
-    "simple",
-  );
-  const mixedSigning = signatureMode === "mixed";
+  type SignatureMode = SignatureLevel | "mixed-required" | "mixed-choice";
+  const [signatureMode, setSignatureMode] = useState<SignatureMode>("simple");
+  const eachSignerChooses = signatureMode === "mixed-choice";
+  const mixedSigning = eachSignerChooses || signatureMode === "mixed-required";
   const signatureLevel = mixedSigning ? "simple" : signatureMode;
+  const mixedSummary = eachSignerChooses
+    ? "review.mixedSummary"
+    : "review.mixedRequiredSummary";
   const mixedLocale = language || record?.defaultLanguage || "en";
   const [customerFingerprint, setCustomerFingerprint] = useState("");
   const [isConfirmationOpen, setIsConfirmationOpen] = useState(false);
@@ -167,7 +170,7 @@ export function ReviewShell({
           ...(record?.mixedSigningAvailable && mixedSigning
             ? {
                 mixedSigning: {
-                  mode: "each-signer-chooses",
+                  ...(eachSignerChooses ? { mode: "each-signer-chooses" } : {}),
                   providerSignerId: mixedParties?.[0]?.id,
                   customerSignerId: mixedParties?.[1]?.id,
                   ...(customerFingerprint
@@ -515,10 +518,16 @@ export function ReviewShell({
             {mixedParties && mixedSigning ? (
               <div lang={mixedLocale} className="well mt-4 space-y-3 p-4">
                 <p className="text-sm">
-                  {t(mixedLocale, "review.mixedOrder", {
-                    first: mixedParties[0]!.name,
-                    second: mixedParties[1]!.name,
-                  })}
+                  {t(
+                    mixedLocale,
+                    eachSignerChooses
+                      ? "review.mixedOrder"
+                      : "review.mixedRequiredOrder",
+                    {
+                      first: mixedParties[0]!.name,
+                      second: mixedParties[1]!.name,
+                    },
+                  )}
                 </p>
                 <label className="grid gap-1 text-sm">
                   {t(mixedLocale, "review.mixedFingerprint")}
@@ -551,9 +560,7 @@ export function ReviewShell({
                     className="field-input"
                     disabled={sendPhase === "sending" || Boolean(notice)}
                     onChange={(event) =>
-                      setSignatureMode(
-                        event.target.value as SignatureLevel | "mixed",
-                      )
+                      setSignatureMode(event.target.value as SignatureMode)
                     }
                     value={signatureMode}
                   >
@@ -576,15 +583,20 @@ export function ReviewShell({
                         </option>
                       ))}
                     {mixedParties ? (
-                      <option lang={mixedLocale} value="mixed">
-                        {t(mixedLocale, "review.mixedOptIn")}
-                      </option>
+                      <>
+                        <option lang={mixedLocale} value="mixed-required">
+                          {t(mixedLocale, "review.mixedRequired")}
+                        </option>
+                        <option lang={mixedLocale} value="mixed-choice">
+                          {t(mixedLocale, "review.mixedOptIn")}
+                        </option>
+                      </>
                     ) : null}
                   </select>
                 </label>
                 <p className="mt-3 text-sm leading-6 text-(--secondary)">
                   {mixedSigning
-                    ? t(mixedLocale, "review.mixedSummary")
+                    ? t(mixedLocale, mixedSummary)
                     : signatureLevel === "simple" || !record.signingProvider
                       ? "Signers sign here, and the finished PDF is sealed by this install."
                       : record.signingProvider.advancedOnly
@@ -637,7 +649,7 @@ export function ReviewShell({
           onConfirm={handleConfirmSend}
           signatureType={
             mixedSigning && mixedParties
-              ? t(mixedLocale, "review.mixedSummary")
+              ? t(mixedLocale, mixedSummary)
               : record.signingProvider && signatureLevel !== "simple"
                 ? describeSignatureLevel(
                     signatureLevel,

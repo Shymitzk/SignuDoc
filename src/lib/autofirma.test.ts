@@ -5,6 +5,7 @@ import {
   AUTOFIRMA_PATH,
   autoFirmaCertificateFingerprint,
   autoFirmaPageUrl,
+  isAutoFirmaDesktop,
   parseAutoFirmaChallenge,
   parseAutoFirmaCompletion,
 } from "./autofirma.ts";
@@ -34,6 +35,21 @@ test("the pilot requires an explicit selection and one SHA-256 certificate finge
     }),
     null,
   );
+});
+
+test("the pilot only offers Windows desktop Chrome or Edge", () => {
+  const chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150.0.0.0";
+  assert.equal(isAutoFirmaDesktop(chrome), true);
+  assert.equal(isAutoFirmaDesktop(`${chrome} Edg/150.0.0.0`), true);
+  assert.equal(isAutoFirmaDesktop(chrome, true), false);
+  for (const userAgent of [
+    "",
+    `${chrome} Mobile`,
+    chrome.replace("Windows NT 10.0", "Linux"),
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/150.0",
+  ]) {
+    assert.equal(isAutoFirmaDesktop(userAgent), false);
+  }
 });
 
 test("the launch URL carries the state and the PDF digest in a same-origin fragment", () => {

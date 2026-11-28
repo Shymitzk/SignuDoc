@@ -53,6 +53,10 @@ import { getInitials } from "@/lib/initials";
 import { truncateToWholeCharacters } from "@/lib/text-truncate";
 import { postToEmbedParent } from "./embed-parent-message";
 import { type SignerLocale, t } from "@/lib/i18n";
+import {
+  canUseAutoFirmaHere,
+  useAutoFirmaDesktop,
+} from "./use-autofirma-desktop";
 
 const typedSignatureFont =
   '"Snell Roundhand", "Brush Script MT", "Segoe Script", cursive';
@@ -539,9 +543,11 @@ export function SigningLiveShell({
   const mixedChoice = record.mixedSignerChoice ?? record.mixedCustomerChoice;
   const certificateLocked =
     record.mixedSignerChoice?.certificateSelected ?? false;
-  const certificateAvailable =
+  const compatibleDesktop = useAutoFirmaDesktop();
+  const certificateLinked =
     mixedChoice?.certificateAvailable === true &&
     Boolean(record.providerSignature);
+  const certificateAvailable = certificateLinked && compatibleDesktop === true;
   const [mixedMethod, setMixedMethod] = useState<
     "certificate" | "simple" | null
   >(null);
@@ -556,6 +562,11 @@ export function SigningLiveShell({
       (mixedMethod === "simple" && certificateLocked) ||
       (mixedMethod === "certificate" && !certificateAvailable)),
   );
+  const autoFirmaBlocked =
+    providerSignature?.autoFirma === true && compatibleDesktop !== true;
+  const showAutoFirmaDeviceHelp =
+    compatibleDesktop === false &&
+    (certificateLinked || (!mixedChoice && providerSignature?.autoFirma));
   // An approver reviews the document and approves or rejects it. They have
   // no fields, and Finish and Decline become Approve and Reject.
   const isApprover = record.signer.role === "approver";
@@ -834,7 +845,17 @@ export function SigningLiveShell({
   }
 
   async function handleFinishSigning() {
-    if (!canFinish || isSubmitting || !isReauthReady || missingMixedMethod) {
+    if (
+      !canFinish ||
+      isSubmitting ||
+      !isReauthReady ||
+      missingMixedMethod ||
+      autoFirmaBlocked
+    ) {
+      return;
+    }
+    if (providerSignature?.autoFirma && !canUseAutoFirmaHere()) {
+      setSubmitError(t(locale, "autofirma.compatibleDevice"));
       return;
     }
 
@@ -1531,12 +1552,17 @@ export function SigningLiveShell({
                   {t(locale, "mixed.certificateLocked")}
                 </p>
               ) : null}
-              {!certificateAvailable ? (
+              {!certificateLinked ? (
                 <p className="text-(--secondary)">
                   {t(locale, "mixed.certificateUnavailable")}
                 </p>
               ) : null}
             </fieldset>
+          ) : null}
+          {showAutoFirmaDeviceHelp ? (
+            <p className="text-sm text-(--secondary)">
+              {t(locale, "autofirma.compatibleDevice")}
+            </p>
           ) : null}
           {isApprover ? (
             <p className="text-sm leading-6 text-(--secondary)">
@@ -1646,7 +1672,9 @@ export function SigningLiveShell({
             </ShellButton>
             <ShellButton
               className="h-auto min-w-0 max-w-full whitespace-normal py-2 text-center"
-              disabled={!isReauthReady || missingMixedMethod}
+              disabled={
+                !isReauthReady || missingMixedMethod || autoFirmaBlocked
+              }
               loading={isSubmitting}
               onClick={handleFinishSigning}
             >

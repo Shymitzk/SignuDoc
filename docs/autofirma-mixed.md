@@ -1,10 +1,10 @@
 # Firma mixta con AutoFirma: comprobación local
 
-Se activa al enviar un borrador desde la revisión web («Dejar que cada firmante elija cómo firmar») o mediante la [API pública](api.md#mixed-signing-with-autofirma) con `mixedSigning.mode: "each-signer-chooses"` (política v3). No modifica sobres ya enviados, ni sustituye los modos que exigen firma con certificado. Admite exactamente dos firmantes, en dos pasos distintos, sin aprobadores, por correo, fuera de Part 11 y con un PDF de origen sin firmas ni certificaciones PDF. Cada parte elige al llegar su turno, sin opción preseleccionada. Si se inicia AutoFirma, la elección queda fijada aunque la aplicación falle, se cancele la firma o caduque la sesión; se puede reintentar con el certificado vinculado, no cambiar a simple. La API sin `mode` conserva la política v2: certificado obligatorio para el primero y decisión expresa para el segundo, sin aplicar el nuevo bloqueo de elección a esos sobres.
+La revisión web deja elegir explícitamente entre «Firma mixta: AutoFirma obligatoria para el primer firmante» (política v2) y «Dejar que cada firmante elija cómo firmar» (política v3). En la [API pública](api.md#mixed-signing-with-autofirma), un `mixedSigning` sin `mode` conserva v2; `mixedSigning.mode: "each-signer-chooses"` activa v3. Ninguna opción modifica sobres ya enviados. Ambos modos admiten exactamente dos firmantes, en dos pasos distintos, sin aprobadores, por correo, fuera de Part 11 y con un PDF de origen sin firmas ni certificaciones PDF. En v2 el primer firmante debe usar AutoFirma y el segundo elige expresamente; en v3 cada parte elige al llegar su turno, sin opción preseleccionada.
 
 Configurar `SIGNING_PROVIDER=autofirma`, `AUTOFIRMA_TEST_CERT_SHA256` y `MIXED_SIGNING_PROVIDER_USER_ID` (el ID exacto y estable de **una** cuenta verificada de SignuDoc; no su correo ni un ID elegido por el remitente). Sin esa vinculación no se pueden enviar sobres mixtos. El correo y el nombre del primer firmante deben coincidir con los de la cuenta; quedan congelados con el ID y la huella al enviar. El titular debe iniciar sesión en esa cuenta en el mismo navegador antes de consentir o firmar (también para firma simple en v3), y mantener la misma sesión desde el inicio del reto hasta volver de AutoFirma. Si cambia de cuenta, de sesión, de identidad o de huella antes de guardar la firma con certificado, se rechaza; no editar el sobre para eludirlo. El piloto anterior de un solo firmante no usa estos requisitos adicionales.
 
-Para ofrecer al segundo firmante la opción de certificado, vincular su certificado público antes de enviar: SHA-256 del DER, 64 caracteres hexadecimales en minúsculas (sin dos puntos). Verificar por un canal independiente que esa huella corresponde al certificado del cliente. No pedir el PFX/P12 ni la clave privada. En esta versión la ruta de AutoFirma del navegador está probada para RSA, en Chrome o Edge en Windows.
+Para ofrecer al segundo firmante la opción de certificado, vincular su certificado público antes de enviar: SHA-256 del DER, 64 caracteres hexadecimales en minúsculas (sin dos puntos). Verificar por un canal independiente que esa huella corresponde al certificado del cliente. No pedir el PFX/P12 ni la clave privada. En esta versión la ruta de AutoFirma del navegador está pensada para RSA, en Chrome o Edge en Windows. Si el dispositivo no es compatible, abre el mismo enlace de la invitación en un ordenador Windows con AutoFirma instalada. No se inicia la sesión ni se fija el método en un dispositivo detectado como incompatible. La detección del navegador solo orienta sobre compatibilidad: no comprueba la identidad ni demuestra de antemano que AutoFirma o el certificado funcionen.
 
 ## Requisitos para validar ambos certificados
 
@@ -19,7 +19,7 @@ La admisión usa la huella congelada, el nombre, el uso de firma, la cadena conf
 
 El correo del segundo firmante sale después de que se guarde la primera revisión válida. Su vista previa contiene esa revisión. En v3 se admiten las cuatro combinaciones: cada firma simple añade apariencias y un sello incremental de la instalación, no un certificado atribuido al firmante; cada firma con certificado propio añade su CMS. La preparación inicial normaliza únicamente el original sin firma, conservado en almacenamiento. El PDF final conserva íntegra, byte por byte, la primera revisión como prefijo. La auditoría registra el método efectivo de cada firmante.
 
-En v3, el bloqueo del sobre serializa el inicio de AutoFirma con la confirmación simple. Si se inicia primero AutoFirma, solo se permite completar con el certificado; si se guarda primero la firma simple, el turno ya está cerrado. El bloqueo de método no depende de la vida de la sesión de retorno. En v2, el segundo firmante conserva el comportamiento histórico: vence la vía que confirma primero la transacción de cierre.
+En v3, la elección de AutoFirma y su sesión se guardan juntas, después de comprobar el dispositivo, la configuración de la instalación y preparar la revisión del PDF. El bloqueo del sobre serializa esa transacción con la confirmación simple: si se guarda primero la firma simple, el turno ya está cerrado. Una vez iniciado AutoFirma, los fallos, la cancelación o la caducidad de la sesión no permiten cambiar a firma simple; el firmante puede reintentar con el certificado vinculado. En v2, el segundo firmante conserva el comportamiento histórico: vence la vía que confirma primero la transacción de cierre.
 
 ## Corte de versión y reversión (sin coexistencia)
 
@@ -39,6 +39,10 @@ Usar un PostgreSQL dedicado cuyo nombre incluya `e2e`, correo `capture`, almacen
 node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/lib/provider-signing.dbtest.ts
 node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test src/lib/services/{mixed-certificate-policy,pdf-revision,pdf-seal}.test.ts
 npm run typecheck
+npm run build
+# Con AutoScript instalado (ver autofirma-pilot.md), Chromium de Playwright
+# y E2E_DATABASE_URL apuntando a una base NUEVA en PostgreSQL aislado de loopback:
+node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON e2e/mixed-autofirma.mjs
 ```
 
 Las pruebas de integración producen CMS con claves de prueba, no abren AutoFirma real. Antes de desplegar, comprobar las dos opciones en los ordenadores de los titulares, con certificados y CRL admitidos, y verificar el PDF final y la auditoría por separado.
