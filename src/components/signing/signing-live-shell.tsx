@@ -536,7 +536,20 @@ export function SigningLiveShell({
   const part11 = record.part11 ?? null;
   // Signed with a certificate in the signer's own name: Finish goes to the
   // signing provider, which signs, then sends the signer back.
-  const providerSignature = record.providerSignature ?? null;
+  const customerChoice = record.mixedCustomerChoice;
+  const [mixedMethod, setMixedMethod] = useState<
+    "certificate" | "simple" | null
+  >(null);
+  const offeredProviderSignature = record.providerSignature ?? null;
+  const providerSignature =
+    customerChoice && mixedMethod !== "certificate"
+      ? null
+      : offeredProviderSignature;
+  const missingMixedMethod = Boolean(
+    customerChoice &&
+    (!mixedMethod ||
+      (mixedMethod === "certificate" && !offeredProviderSignature)),
+  );
   // An approver reviews the document and approves or rejects it. They have
   // no fields, and Finish and Decline become Approve and Reject.
   const isApprover = record.signer.role === "approver";
@@ -815,7 +828,7 @@ export function SigningLiveShell({
   }
 
   async function handleFinishSigning() {
-    if (!canFinish || isSubmitting || !isReauthReady) {
+    if (!canFinish || isSubmitting || !isReauthReady || missingMixedMethod) {
       return;
     }
 
@@ -835,6 +848,9 @@ export function SigningLiveShell({
                 }
               : {
                   ...buildSigningSubmissionPayload(record, enteredValues),
+                  ...(customerChoice
+                    ? { mixedSigningMethod: mixedMethod }
+                    : {}),
                   ...(part11
                     ? {
                         reauthentication: {
@@ -1089,11 +1105,11 @@ export function SigningLiveShell({
             })}
           </div>
         ) : null}
-        {signatureProblem && providerSignature ? (
+        {signatureProblem && offeredProviderSignature ? (
           <div className="notice notice-danger" role="alert">
             {describeProviderProblem(
               signatureProblem,
-              providerSignature.providerName,
+              offeredProviderSignature.providerName,
               locale,
             )}
           </div>
@@ -1475,6 +1491,39 @@ export function SigningLiveShell({
             setSubmitError(null);
           }}
         >
+          {customerChoice ? (
+            <fieldset className="grid gap-2 text-sm" disabled={isSubmitting}>
+              <legend className="mb-2 font-semibold">
+                {locale === "es"
+                  ? "Elige cómo quieres firmar"
+                  : "Choose how to sign"}
+              </legend>
+              <label className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="mixed-signing-method"
+                  checked={mixedMethod === "simple"}
+                  onChange={() => setMixedMethod("simple")}
+                />
+                {locale === "es"
+                  ? "Firma electrónica simple (sin certificado propio)"
+                  : "Simple electronic signature (no signer certificate)"}
+              </label>
+              {customerChoice.certificateAvailable ? (
+                <label className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="mixed-signing-method"
+                    checked={mixedMethod === "certificate"}
+                    onChange={() => setMixedMethod("certificate")}
+                  />
+                  {locale === "es"
+                    ? "Mi certificado vinculado por el remitente, mediante AutoFirma"
+                    : "My certificate linked by the sender, using AutoFirma"}
+                </label>
+              ) : null}
+            </fieldset>
+          ) : null}
           {isApprover ? (
             <p className="text-sm leading-6 text-(--secondary)">
               {t(locale, "approval.finish.confirm")}
@@ -1564,7 +1613,7 @@ export function SigningLiveShell({
               {t(locale, "finishDialog.back")}
             </ShellButton>
             <ShellButton
-              disabled={!isReauthReady}
+              disabled={!isReauthReady || missingMixedMethod}
               loading={isSubmitting}
               onClick={handleFinishSigning}
             >

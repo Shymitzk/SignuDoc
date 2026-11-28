@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { SIGNER_LANGUAGES } from "../i18n.ts";
+import { mixedSigningOptInSchema } from "../mixed-signing.ts";
 
 import {
   auditActorTypes,
@@ -49,6 +50,7 @@ export const reminderIntervalDaysSchema = z
 
 /** What the sender chooses on the last step before sending. */
 export const sendEnvelopeOptionsSchema = z.object({
+  mixedSigning: mixedSigningOptInSchema.optional(),
   language: z.enum(SIGNER_LANGUAGES).optional(),
   expiresInDays: deadlineDaysSchema.optional(),
   reminderIntervalDays: reminderIntervalDaysSchema.optional(),

@@ -10,7 +10,7 @@ import {
   SigningVerificationRequiredError,
   getSigningDocumentForToken,
 } from "@/lib/signing";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
@@ -88,7 +88,7 @@ export async function GET(
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "signing_document_read_failure",
       ipAddress: getClientIpAddress(request.headers),
       message: "Unexpected failure while loading a signing document.",

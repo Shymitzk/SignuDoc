@@ -216,9 +216,11 @@ async function sendExpiryNotices({
       await noteExpiryNoticeSent(envelope, now, database);
 
       summary.expiryNoticesSent += 1;
-    } catch (error) {
+    } catch {
       summary.expiryNoticeFailures.push(envelope.id);
-      console.error(`Expiry notice failed for envelope ${envelope.id}:`, error);
+      console.error(
+        `[signing] Expiry notice failed for envelope ${envelope.id}.`,
+      );
     }
   }
 }
@@ -296,11 +298,10 @@ async function sendAutomaticReminders({
       if (sent) {
         summary.remindersSent += 1;
       }
-    } catch (error) {
+    } catch {
       summary.reminderFailures.push(envelopeId);
       console.error(
-        `Automatic reminder failed for envelope ${envelopeId}:`,
-        error,
+        `[signing] Automatic reminder failed for envelope ${envelopeId}.`,
       );
     }
   }

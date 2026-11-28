@@ -30,6 +30,7 @@ import {
   finishSignerSignedPdf,
   getSealIdentity,
   saveInstallSealedPdf,
+  sealMixedSigningRevision,
   type SealPurpose,
 } from "./seal-identity.ts";
 import {
@@ -80,6 +81,14 @@ export async function loadInstallSealer(): Promise<PdfSealer> {
 
   return (pdfDocument, purpose) =>
     saveInstallSealedPdf(pdfDocument, purpose, { branding, identity });
+}
+
+/** Prepare the installation identity before taking the envelope lock. */
+export async function loadIncrementalInstallSealer() {
+  const identity = await getSealIdentity();
+  const branding = await getBranding();
+  return (revision: Uint8Array) =>
+    sealMixedSigningRevision(revision, identity, branding);
 }
 
 const CERTIFICATE_FINGERPRINT_VERSION = 1;
@@ -2291,6 +2300,13 @@ function describeSignerEvidence(
     );
   }
 
+  if (signed?.metadata?.mixedSigningMethod === "simple") {
+    details.push(
+      locale === "es"
+        ? "Firma electrónica simple, elegida expresamente; sin certificado del firmante."
+        : "Explicitly selected simple electronic signature; no signer certificate.",
+    );
+  }
   details.push(...describeProviderSignatureEvidence(locale, signed, redacted));
 
   if (!redacted && signed?.ipAddress) {
@@ -2838,6 +2854,8 @@ export async function finalizeEnvelope(
   {
     seal,
     signedRevision,
+    privateDiagnostics = false,
+    incrementalSeal,
     storageService = createStorageService(),
   }: SealOption & {
     /**
@@ -2845,6 +2863,8 @@ export async function finalizeEnvelope(
      * certificates: it is the signed document, and gets validation data.
      */
     signedRevision?: Uint8Array;
+    incrementalSeal?: (revision: Uint8Array) => Promise<Uint8Array>;
+    privateDiagnostics?: boolean;
     storageService?: StorageService;
   } = {},
 ): Promise<FinalizedEnvelopeArtifacts> {
@@ -2854,7 +2874,9 @@ export async function finalizeEnvelope(
     userId: input.envelope.userId,
   };
   const signedPdfBytes = signedRevision
-    ? await finishSignerSignedPdf(signedRevision)
+    ? incrementalSeal
+      ? await incrementalSeal(signedRevision)
+      : await finishSignerSignedPdf(signedRevision, { privateDiagnostics })
     : await renderFinalizedEnvelopePdf(
         {
           auditEvents: input.auditEvents,

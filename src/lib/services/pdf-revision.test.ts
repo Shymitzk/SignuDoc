@@ -13,7 +13,17 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import { PDFDocument, PDFName, StandardFonts } from "pdf-lib";
+import {
+  decodePDFRawStream,
+  PDFArray,
+  PDFDict,
+  PDFDocument,
+  PDFHexString,
+  PDFName,
+  PDFNumber,
+  PDFRawStream,
+  StandardFonts,
+} from "pdf-lib";
 
 import type { FieldRecord } from "../schemas/field.ts";
 import {
@@ -34,6 +44,7 @@ import {
 import {
   prepareRevisionZero,
   prepareSignerRevision,
+  prepareSimpleSignerRevision,
   SIGNER_SIGNATURE_BYTES,
 } from "./pdf-revision.ts";
 import { buildCadesSignature, requestDocumentTimestamp } from "./pdf-seal.ts";
@@ -306,6 +317,133 @@ test("each signer's revision keeps the signatures before it valid", async (t) =>
     );
     assert.match(report, /Signer Certificate Common Name: Alice Example/);
     assert.match(report, /Signer Certificate Common Name: Bob Example/);
+  });
+});
+
+test("a simple signer adds only locked appearances after a certificate signature", async () => {
+  await withPki(async (pki) => {
+    const alice = pki.issueSigner({ commonName: "Alice Example" });
+    const prepared = await prepareSignerRevision(
+      await prepareRevisionZero(await makeSource()),
+      {
+        fields: aliceFields,
+        images: new Map(),
+        pages: [],
+        signature: { fieldName: "Alice", signingTime: new Date() },
+      },
+    );
+    const first = await signRevision(prepared, alice, { level: "advanced" });
+    const originalBytes = Buffer.from(first.bytes);
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const bytes = await prepareSimpleSignerRevision(first.bytes, {
+      fields: [
+        field({
+          ...bobFields[0],
+          imageKey: "bob.png",
+          inputMethod: "drawn",
+          value: undefined,
+          x: 0.25,
+        }),
+        field({ ...bobFields[1], page: 1 }),
+        field({ id: "not-submitted", page: 2, submittedAt: undefined }),
+      ],
+      images: new Map([["bob.png", png]]),
+      pages: [{ heightPt: 792, pageNumber: 2, widthPt: 792 }],
+    });
+
+    assert.ok(bytes.length > originalBytes.length);
+    assert.deepEqual(
+      Buffer.from(bytes.subarray(0, originalBytes.length)),
+      originalBytes,
+    );
+    assert.deepEqual(Buffer.from(first.bytes), originalBytes);
+    const signatures = findSignatures(bytes);
+    assert.equal(signatures.length, 1);
+    assert.deepEqual(signatures, findSignatures(originalBytes));
+    const { byteRange, contents } = signatures[0]!;
+    const [start, length, resume, tail] = byteRange;
+    assert.equal(resume + tail, originalBytes.length);
+    const digest = createHash("sha256")
+      .update(bytes.subarray(start, start + length))
+      .update(bytes.subarray(resume, resume + tail))
+      .digest();
+    assert.deepEqual(digest, prepared.digest);
+    assert.match(
+      checkSignerSignature(contents, digest, { level: "advanced" }).subject,
+      /Alice Example/,
+    );
+
+    const loaded = await PDFDocument.load(bytes);
+    assert.deepEqual(
+      loaded
+        .getForm()
+        .getFields()
+        .map((item) => item.getName()),
+      ["Alice"],
+    );
+    const original = await PDFDocument.load(originalBytes);
+    const pages = loaded.getPages();
+    assert.deepEqual(
+      pages.map((page) => page.node.Annots()?.size()),
+      [4, 1],
+    );
+
+    for (const [index, id, expectedRect, operator] of [
+      [0, "b-date", [61.2, 118.8, 244.8, 158.4], /\bTj\b/],
+      [1, "b-sign", [108, 198, 345.6, 237.6], /\bDo\b/],
+    ] as const) {
+      const page = pages[index]!;
+      const previousPage = original.getPage(index);
+      for (const key of [PDFName.of("Contents"), PDFName.of("Resources")]) {
+        assert.equal(
+          page.node.lookup(key)?.toString(),
+          previousPage.node.lookup(key)?.toString(),
+        );
+      }
+      const annots = page.node.Annots()!;
+      const previousAnnots = previousPage.node.Annots();
+      for (let i = 0; i < (previousAnnots?.size() ?? 0); i++) {
+        assert.equal(
+          annots.get(i).toString(),
+          previousAnnots!.get(i).toString(),
+        );
+      }
+      const annotation = annots.lookup(annots.size() - 1, PDFDict);
+      assert.equal(
+        annotation.lookup(PDFName.of("Subtype"), PDFName).asString(),
+        "/Stamp",
+      );
+      assert.equal(
+        annotation.lookup(PDFName.of("NM"), PDFHexString).decodeText(),
+        `signudoc-field-${id}`,
+      );
+      assert.equal(
+        annotation.lookup(PDFName.of("F"), PDFNumber).asNumber(),
+        4 | 64 | 128 | 512,
+      );
+      const rect = annotation.lookup(PDFName.of("Rect"), PDFArray);
+      assert.deepEqual(
+        Array.from({ length: rect.size() }, (_, i) =>
+          Number(rect.lookup(i, PDFNumber).asNumber().toFixed(3)),
+        ),
+        expectedRect,
+      );
+      const appearance = annotation
+        .lookup(PDFName.of("AP"), PDFDict)
+        .lookup(PDFName.of("N"));
+      assert.ok(appearance instanceof PDFRawStream);
+      assert.equal(
+        appearance.dict.lookup(PDFName.of("Subtype"), PDFName).asString(),
+        "/Form",
+      );
+      assert.match(
+        Buffer.from(decodePDFRawStream(appearance).decode()).toString("latin1"),
+        operator,
+      );
+    }
   });
 });
 

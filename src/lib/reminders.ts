@@ -698,11 +698,8 @@ async function deliverReminder(
         `,
         [persisted.envelopeId, persisted.auditEventId],
       );
-    }, database).catch((rollbackError) => {
-      console.error(
-        `Failed to roll back a reminder for envelope ${persisted.envelopeId} after email delivery failure:`,
-        rollbackError,
-      );
+    }, database).catch(() => {
+      console.error("[signing] Could not roll back a failed reminder.");
     });
 
     throw error;
@@ -802,10 +799,7 @@ export async function sendManualEnvelopeNudge(
     } catch (error) {
       // Put back as it was by deliverReminder. The others still go, and
       // the sender is told only who was reminded, so this one is logged.
-      console.error(
-        `Failed to send the reminder for envelope ${envelopeId} to signer ${persisted.signerId}:`,
-        error,
-      );
+      console.error("[signing] Reminder delivery failed.");
       deliveryError ??= error;
     }
   }

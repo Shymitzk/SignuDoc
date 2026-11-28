@@ -1,0 +1,362 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { devNull, tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+
+import { readEnv, type EnvSource } from "../utils/env.ts";
+import {
+  children,
+  contentBytes,
+  contextTag,
+  expectTag,
+  readOid,
+  readTime,
+  readTlv,
+  TAG,
+  type Tlv,
+} from "./der.ts";
+import { isSelfSigned, parseCertificate, type Certificate } from "./pdf-ltv.ts";
+
+const DOCUMENT_SIGNING_EKUS = [
+  "1.3.6.1.5.5.7.3.36", // id-kp-documentSigning (RFC 9336)
+  "1.3.6.1.4.1.311.10.3.12", // Microsoft Document Signing (also used by FNMT)
+];
+const FRESHEST_CRL = "2.5.29.46";
+
+export class MixedCertificatePolicyError extends Error {
+  constructor() {
+    super(
+      "The customer's certificate could not be validated for mixed signing.",
+    );
+    this.name = "MixedCertificatePolicyError";
+  }
+}
+
+function requireValid(value: unknown): asserts value {
+  if (!value) throw new MixedCertificatePolicyError();
+}
+
+function extensions(bytes: Buffer, wrapper: Tlv | undefined) {
+  const result = new Map<string, Tlv>();
+  if (wrapper) {
+    const [sequence] = children(bytes, wrapper);
+    for (const extension of children(
+      bytes,
+      expectTag(sequence, TAG.sequence, "extensions"),
+    )) {
+      const fields = children(bytes, extension);
+      const oid = readOid(bytes, fields[0]!);
+      requireValid(!result.has(oid));
+      result.set(
+        oid,
+        expectTag(fields.at(-1), TAG.octetString, "an extension value"),
+      );
+    }
+  }
+  return result;
+}
+
+function assertCertificateUse(certificate: Certificate, ca: boolean) {
+  const { der, x509 } = certificate;
+  requireValid(x509.ca === ca);
+  const [tbs] = children(der, readTlv(der));
+  const ext = extensions(
+    der,
+    children(der, tbs!).find((item) => item.tag === contextTag(3)),
+  );
+  requireValid(!ext.has(FRESHEST_CRL));
+  const distribution = ext.get("2.5.29.31");
+  if (distribution) {
+    const points = expectTag(
+      readTlv(der, distribution.contentStart, distribution.end),
+      TAG.sequence,
+      "distribution points",
+    );
+    requireValid(points.end === distribution.end);
+    for (const point of children(der, points)) {
+      // Only direct distribution points, without a subset of reasons.
+      requireValid(
+        children(der, point).every((field) => field.tag === contextTag(0)),
+      );
+    }
+  }
+  // EKU, when present, must explicitly permit document signing. This applies
+  // to configured issuers too: OpenSSL has no document-signing purpose.
+  if (ext.has("2.5.29.37")) {
+    requireValid(
+      DOCUMENT_SIGNING_EKUS.some((oid) => x509.keyUsage?.includes(oid)),
+    );
+  }
+  if (!ca) {
+    const ku = ext.get("2.5.29.15");
+    requireValid(ku);
+    const bits = expectTag(
+      readTlv(der, ku.contentStart, ku.end),
+      TAG.bitString,
+      "key usage",
+    );
+    const usage = contentBytes(der, bits);
+    const [unused, first] = usage;
+    // digitalSignature or contentCommitment; never keyCertSign or cRLSign.
+    requireValid(
+      bits.end === ku.end &&
+        unused !== undefined &&
+        unused <= 7 &&
+        ((usage.at(-1) ?? 0) & ((1 << unused) - 1)) === 0 &&
+        first !== undefined &&
+        (first & 0xc0) !== 0 &&
+        (first & 0x06) === 0,
+    );
+  }
+}
+
+function readCurrentCrl(der: Buffer, now: number) {
+  const [tbs] = children(der, readTlv(der));
+  const fields = children(der, tbs!);
+  const offset = fields[0]?.tag === TAG.integer ? 1 : 0;
+  const thisUpdate = readTime(der, fields[offset + 2]!).getTime();
+  const nextUpdate = readTime(der, fields[offset + 3]!).getTime();
+  requireValid(thisUpdate <= now && now < nextUpdate);
+  const ext = extensions(
+    der,
+    fields.slice(offset + 4).find((item) => item.tag === contextTag(0)),
+  );
+  requireValid(!ext.has(FRESHEST_CRL) && !ext.has("2.5.29.27"));
+  const issuer = expectTag(fields[offset + 1], TAG.sequence, "a CRL issuer");
+  return {
+    der,
+    issuer: der.subarray(issuer.start, issuer.end),
+    idp: ext.get("2.5.29.28"),
+  };
+}
+
+function assertCrlScope(
+  { der, idp }: ReturnType<typeof readCurrentCrl>,
+  target: Certificate,
+) {
+  if (!idp) return;
+  const point = expectTag(
+    readTlv(der, idp.contentStart, idp.end),
+    TAG.sequence,
+    "an issuing distribution point",
+  );
+  requireValid(point.end === idp.end);
+  let previous = -1;
+  for (const field of children(der, point)) {
+    const number = field.tag & 0x1f;
+    requireValid(number > previous);
+    previous = number;
+    if (field.tag === contextTag(0)) {
+      const [name, ...extra] = children(der, field);
+      requireValid(name?.tag === contextTag(0) && extra.length === 0);
+      const uris = children(der, name);
+      requireValid(
+        uris.every((uri) => uri.tag === contextTag(6, false)) &&
+          uris.some((uri) =>
+            target.crlUrls.includes(contentBytes(der, uri).toString("latin1")),
+          ),
+      );
+    } else {
+      // Only the applicable certificate kind is allowed. Never accept a CRL
+      // limited by reasons, indirect CRLs, or attribute certificate CRLs.
+      requireValid(
+        field.tag === contextTag(target.x509.ca ? 2 : 1, false) &&
+          contentBytes(der, field).equals(Buffer.of(0xff)),
+      );
+    }
+  }
+}
+
+function issuedBy(target: Certificate, issuer: Certificate): boolean {
+  return (
+    target.issuerName.equals(issuer.subjectName) &&
+    target.x509.checkIssued(issuer.x509) &&
+    target.x509.verify(issuer.x509.publicKey)
+  );
+}
+
+function localPath(value: string | undefined): string {
+  requireValid(value && isAbsolute(value) && !/^[\\/]{2}/.test(value));
+  return value;
+}
+
+async function readPemBundle(path: string, label: "CERTIFICATE" | "X509 CRL") {
+  const pem = await readFile(path, "utf8");
+  const block = new RegExp(
+    `-----BEGIN ${label}-----([A-Za-z0-9+/=\\s]+)-----END ${label}-----`,
+    "g",
+  );
+  const parts = [...pem.matchAll(block)];
+  requireValid(parts.length > 0 && !pem.replace(block, "").trim());
+  return parts.map(([, body]) => {
+    const base64 = body!.replace(/\s/g, "");
+    const der = Buffer.from(base64, "base64");
+    requireValid(
+      der.toString("base64") === base64 &&
+        expectTag(readTlv(der), TAG.sequence, "a PEM payload").end ===
+          der.length,
+    );
+    return der;
+  });
+}
+
+function toPem(label: string, bytes: Buffer): string {
+  const lines = bytes
+    .toString("base64")
+    .match(/.{1,64}/g)!
+    .join("\n");
+  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----\n`;
+}
+
+function verifyWithOpenSsl(executable: string, args: string[], leaf: string) {
+  return new Promise<void>((resolve, reject) => {
+    const child = execFile(
+      executable,
+      args,
+      {
+        env: { NODE_ENV: "production", OPENSSL_CONF: devNull, LC_ALL: "C" },
+        encoding: "utf8",
+        timeout: 5_000,
+        maxBuffer: 16 * 1024,
+        killSignal: "SIGKILL",
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        // Do not attach child output, paths, or certificate details to errors.
+        if (error || stderr.trim() || stdout.trim() !== "stdin: OK")
+          reject(new MixedCertificatePolicyError());
+        else resolve();
+      },
+    );
+    child.stdin?.on("error", () => reject(new MixedCertificatePolicyError()));
+    child.stdin?.end(leaf);
+  });
+}
+
+/**
+ * Call with the leaf from checkSignerSignature and the SHA-256 of the public
+ * certificate's DER (64 hex digits), bound to the invitation before sending.
+ *
+ * Opt-in: configure absolute, operator-controlled paths to OpenSSL 3.x
+ * (MIXED_CERTIFICATE_OPENSSL_PATH), one PEM root (MIXED_CERTIFICATE_TRUST_ROOTS_PATH),
+ * zero or one PEM intermediate (MIXED_CERTIFICATE_INTERMEDIATES_PATH), and PEM CRLs
+ * (MIXED_CERTIFICATE_CRLS_PATH). Keep the CRL bundle atomically refreshed with
+ * the latest full, direct CRL for each non-anchor certificate's issuer and
+ * distribution point. No system anchors, CMS-supplied issuers, network
+ * lookups, or LTV evidence are used.
+ */
+export async function assertMixedCustomerCertificate(
+  certificate: Certificate,
+  expected: { certificateSha256: string },
+  env: EnvSource = process.env,
+): Promise<void> {
+  try {
+    const pin = expected.certificateSha256;
+    requireValid(
+      typeof pin === "string" && pin.length === 64 && /^[a-f\d]+$/i.test(pin),
+    );
+    const leaf = parseCertificate(certificate.der);
+    requireValid(leaf.fingerprint === pin.toLowerCase() && !isSelfSigned(leaf));
+    assertCertificateUse(leaf, false);
+
+    const executable = localPath(
+      readEnv(env, "MIXED_CERTIFICATE_OPENSSL_PATH"),
+    );
+    const rootsPath = localPath(
+      readEnv(env, "MIXED_CERTIFICATE_TRUST_ROOTS_PATH"),
+    );
+    const intermediatesPath = readEnv(
+      env,
+      "MIXED_CERTIFICATE_INTERMEDIATES_PATH",
+    );
+    const crlsPath = localPath(readEnv(env, "MIXED_CERTIFICATE_CRLS_PATH"));
+    const [roots, intermediates, crls] = await Promise.all([
+      readPemBundle(rootsPath, "CERTIFICATE"),
+      intermediatesPath
+        ? readPemBundle(localPath(intermediatesPath), "CERTIFICATE")
+        : [],
+      readPemBundle(crlsPath, "X509 CRL"),
+    ]);
+    requireValid(roots.length === 1 && intermediates.length <= 1);
+    const root = parseCertificate(roots[0]!);
+    assertCertificateUse(root, true);
+    requireValid(isSelfSigned(root));
+
+    const intermediate = intermediates[0] && parseCertificate(intermediates[0]);
+    if (intermediate) {
+      assertCertificateUse(intermediate, true);
+      requireValid(
+        !intermediate.subjectName.equals(root.subjectName) &&
+          !isSelfSigned(intermediate) &&
+          issuedBy(intermediate, root) &&
+          !issuedBy(leaf, root),
+      );
+    }
+    requireValid(issuedBy(leaf, intermediate ?? root));
+    const targets = intermediate
+      ? [
+          { target: intermediate, issuer: root },
+          { target: leaf, issuer: intermediate },
+        ]
+      : [{ target: leaf, issuer: root }];
+    requireValid(crls.length === targets.length);
+
+    // Give OpenSSL exactly the material just checked, even if the operator
+    // replaces the source bundle concurrently. The customer's leaf uses stdin.
+    const dir = await mkdtemp(join(tmpdir(), "signudoc-mixed-cert-"));
+    try {
+      const auth = join(dir, "roots.pem");
+      const chain = join(dir, "intermediates.pem");
+      const revocation = join(dir, "crl.pem");
+      await writeFile(auth, toPem("CERTIFICATE", root.der), { mode: 0o600 });
+      if (intermediate)
+        await writeFile(chain, toPem("CERTIFICATE", intermediate.der), {
+          mode: 0o600,
+        });
+      const now = Date.now();
+      const lists = crls.map((der) => readCurrentCrl(der, now));
+      // Each invocation checks revocation and validates the chain to the root,
+      // but -crl_check checks only the supplied target, never the trust anchor.
+      // OpenSSL also enforces the signed CRL issuer, scope and distribution point.
+      for (const { target, issuer } of targets) {
+        const matches = lists.filter((list) =>
+          list.issuer.equals(issuer.subjectName),
+        );
+        requireValid(matches.length === 1);
+        const list = matches[0]!;
+        assertCrlScope(list, target);
+        await writeFile(revocation, toPem("X509 CRL", list.der), {
+          mode: 0o600,
+        });
+        await verifyWithOpenSsl(
+          executable,
+          [
+            "verify",
+            "-no-CAfile",
+            "-no-CApath",
+            "-no-CAstore",
+            "-trusted",
+            auth,
+            ...(issuer === intermediate
+              ? ["-untrusted", chain, "-verify_depth", "1"]
+              : ["-verify_depth", "0"]),
+            "-CRLfile",
+            revocation,
+            "-crl_check",
+            "-x509_strict",
+            "-check_ss_sig",
+            "-auth_level",
+            "2",
+            "-attime",
+            String(Math.floor(now / 1000)),
+          ],
+          toPem("CERTIFICATE", target.der),
+        );
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  } catch {
+    throw new MixedCertificatePolicyError();
+  }
+}

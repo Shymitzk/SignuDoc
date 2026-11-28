@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { getDb } from "@/lib/db/connection";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
@@ -56,7 +56,7 @@ export async function POST(request: Request, context: EmailCodeRouteContext) {
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "signing_email_code_failure",
       ipAddress: getClientIpAddress(request.headers),
       message: "Unexpected failure while sending a signer code.",

@@ -69,6 +69,11 @@ const metadataSchema = z
   );
 
 export const apiSendOptionsSchema = z.object({
+  // Mixed policies bind existing signer IDs, and are set from the review UI.
+  // Do not silently fall back to ordinary signing if an API caller asks for one.
+  mixedSigning: z
+    .never({ error: "Activate mixed signing from the envelope review page." })
+    .optional(),
   language: z.enum(SIGNER_LANGUAGES).optional(),
   delivery: z.enum(["email", "embedded"]).optional(),
   expiresInDays: deadlineDaysSchema.optional(),

@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
+import { mixedSigningAccountForRequest } from "@/lib/auth/route-session";
 import { ZodError } from "zod";
 
 import { getDb } from "@/lib/db/connection";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
@@ -51,6 +52,7 @@ export async function POST(request: Request, context: ConsentRouteContext) {
   try {
     return NextResponse.json(
       await recordSignerConsent(token, await request.json().catch(() => null), {
+        authenticatedAccountFor: () => mixedSigningAccountForRequest(request),
         database: getDb(),
         requestMeta: {
           ipAddress: getClientIpAddress(request.headers),
@@ -86,7 +88,7 @@ export async function POST(request: Request, context: ConsentRouteContext) {
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "signing_consent_failure",
       ipAddress: getClientIpAddress(request.headers),
       message: "Unexpected failure while recording consent.",

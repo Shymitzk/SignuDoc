@@ -12,7 +12,7 @@ import {
   SigningMutationError,
   submitSigningForToken,
 } from "@/lib/signing";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
@@ -116,7 +116,7 @@ export async function POST(
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "signing_submit_failure",
       ipAddress: getClientIpAddress(request.headers),
       message: "Unexpected failure while submitting a signing action.",

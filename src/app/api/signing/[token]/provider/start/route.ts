@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { mixedSigningAccountForRequest } from "@/lib/auth/route-session";
 import { ZodError } from "zod";
 
 import { getDb } from "@/lib/db/connection";
@@ -12,7 +13,7 @@ import {
   SigningMutationError,
   SigningVerificationRequiredError,
 } from "@/lib/signing";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
@@ -60,6 +61,7 @@ export async function POST(
 
   try {
     const { redirectUrl } = await startProviderSigning(token, body, {
+      authenticatedAccountFor: () => mixedSigningAccountForRequest(request),
       database: getDb(),
       language: request.headers.get("accept-language")?.slice(0, 2) ?? null,
       verifiedMethods: verifiedMethodsForRequest(token, request),
@@ -95,7 +97,7 @@ export async function POST(
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "signing_submit_failure",
       ipAddress: getClientIpAddress(request.headers),
       message: "Unexpected failure while starting a provider signature.",

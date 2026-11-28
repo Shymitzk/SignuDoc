@@ -6,7 +6,7 @@ import {
   ReminderMutationError,
   sendManualEnvelopeNudge,
 } from "@/lib/reminders";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyRateLimit,
   buildRateLimitKey,
@@ -91,7 +91,7 @@ export async function POST(
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "envelope_nudge_failure",
       ipAddress,
       message: "Unexpected failure while sending an envelope reminder.",

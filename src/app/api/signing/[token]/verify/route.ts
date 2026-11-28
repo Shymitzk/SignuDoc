@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 
 import { getDb } from "@/lib/db/connection";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
@@ -99,7 +99,7 @@ export async function POST(request: Request, context: VerifyRouteContext) {
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "signing_verify_failure",
       ipAddress: getClientIpAddress(request.headers),
       message: "Unexpected failure while checking a signer code.",

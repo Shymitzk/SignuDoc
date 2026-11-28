@@ -12,7 +12,7 @@ import {
   SigningMutationError,
   declineSigningForToken,
 } from "@/lib/signing";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyPublicLinkRateLimit,
   buildRateLimitKey,
@@ -116,7 +116,7 @@ export async function POST(
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "signing_decline_failure",
       ipAddress: getClientIpAddress(request.headers),
       message: "Unexpected failure while declining a signing request.",

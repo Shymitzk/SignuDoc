@@ -1,7 +1,18 @@
 import { createHash, randomBytes } from "node:crypto";
 
 import { autoFirmaCertificateFingerprint } from "./autofirma.ts";
-import { getDb, queryOne, type DbPool } from "./db/connection.ts";
+import {
+  allowMixedSigningWrites,
+  type MixedSigningAccountSession,
+} from "./mixed-signing.ts";
+import {
+  getDb,
+  queryOne,
+  withTransaction,
+  type DbExecutor,
+  type DbPool,
+} from "./db/connection.ts";
+import { assertMixedCustomerCertificate } from "./services/mixed-certificate-policy.ts";
 import { findSignatures, fillSignature } from "./services/pdf-incremental.ts";
 import {
   prepareRevisionZero,
@@ -32,6 +43,9 @@ import {
 import { buildSignerRevisionKey } from "./services/storage-keys.ts";
 import type { SignerCheckMethod } from "./signer-checks.ts";
 import {
+  assertMixedFirstSignerAccount,
+  getVerifiedMixedSigningBase,
+  lockMixedSigningBase,
   prepareSignerSubmission,
   submitSigningForToken,
   SigningMutationError,
@@ -59,6 +73,7 @@ const SECRET_CONTEXT = "signudoc/provider-session/v1";
 export const PROVIDER_RETURN_PATH = "/api/signing/provider/return";
 
 type SessionSecret = {
+  mixedAccount?: MixedSigningAccountSession;
   providerData: ProviderData;
   submission: unknown;
   token: string;
@@ -76,6 +91,8 @@ type SessionRow = {
   secretData: string;
   /** The name the document was sent to this signer under. */
   signerName: string;
+  signerId: string;
+  mixedSigning: boolean;
   state: "completed" | "failed" | "pending" | "signing";
   submittedAt: number;
 };
@@ -140,12 +157,14 @@ export async function startProviderSigning(
   token: string,
   input: unknown,
   {
+    authenticatedAccountFor,
     database = getDb(),
     env = process.env,
     language = null,
     storageService = createStorageService(),
     verifiedMethods = [],
   }: {
+    authenticatedAccountFor?: () => Promise<MixedSigningAccountSession | null>;
     database?: DbPool;
     env?: EnvSource;
     language?: string | null;
@@ -158,6 +177,11 @@ export async function startProviderSigning(
     verifiedMethods,
   });
   const { context, submittedAt } = prepared;
+  const mixedAccount =
+    context.mixedSigning?.role === "provider"
+      ? ((await authenticatedAccountFor?.()) ?? null)
+      : null;
+  await assertMixedFirstSignerAccount(context, mixedAccount, database, env);
   const level = context.envelope.signatureLevel as SignatureLevel;
   const provider = signingProviderById(
     context.envelope.signatureProvider ?? "",
@@ -171,10 +195,30 @@ export async function startProviderSigning(
     );
   }
 
+  if (
+    context.mixedSigning &&
+    (provider.id !== "autofirma" ||
+      level !== "advanced" ||
+      (context.mixedSigning.role === "provider" &&
+        autoFirmaCertificateFingerprint(env) !==
+          context.mixedSigning.policy.providerCertificateSha256))
+  ) {
+    throw new SigningMutationError(
+      "El certificado autorizado para el primer firmante ya no está disponible.",
+      409,
+    );
+  }
+
   const returnUrl = returnUrlFor(env);
   let base: Uint8Array;
 
-  if (context.envelope.revisionKey) {
+  if (context.mixedSigning) {
+    const object = await getVerifiedMixedSigningBase(context, storageService);
+    base =
+      context.mixedSigning.role === "provider"
+        ? await prepareRevisionZero(object.body)
+        : object.body;
+  } else if (context.envelope.revisionKey) {
     base = (await storageService.getObject(context.envelope.revisionKey)).body;
 
     if (sha256Hex(base) !== context.envelope.revisionSha256) {
@@ -227,7 +271,8 @@ export async function startProviderSigning(
     key: revisionKey,
   });
 
-  let step;
+  const providerId = provider.id;
+  let step: Awaited<ReturnType<typeof provider.start>>;
 
   try {
     step = await provider.start({
@@ -241,26 +286,44 @@ export async function startProviderSigning(
     });
   } catch (error) {
     await storageService.deleteObject(revisionKey).catch(() => undefined);
-    console.error(`[signing] ${provider.name} refused to start:`, error);
+    if (context.mixedSigning)
+      console.error("[signing] Mixed certificate start failed.");
+    else console.error(`[signing] ${provider.name} refused to start:`, error);
     throw new SigningMutationError(
       `${provider.name} could not start the signature. Try again in a moment.`,
       502,
     );
   }
 
-  const now = Math.floor(Date.now() / 1000);
-  const earlier = await database.query<{ revisionKey: string }>(
-    `
+  async function saveSession(tx: DbExecutor) {
+    const now = Math.floor(Date.now() / 1000);
+    const earlier = await tx.query<{ revisionKey: string }>(
+      `
       UPDATE provider_signing_sessions
       SET state = 'failed', secret_data = ''
       WHERE signer_id = $1 AND state = 'pending'
       RETURNING revision_key AS "revisionKey"
     `,
-    [signer.id],
-  );
+      [signer.id],
+    );
 
-  await database.query(
-    `
+    if (
+      context.mixedSigning &&
+      (await queryOne(
+        tx,
+        `SELECT id FROM provider_signing_sessions
+      WHERE signer_id = $1 AND state = 'signing' AND expires_at >= $2 LIMIT 1`,
+        [signer.id, now],
+      ))
+    ) {
+      throw new SigningMutationError(
+        "Ya hay una firma con certificado en curso.",
+        409,
+      );
+    }
+
+    await tx.query(
+      `
       INSERT INTO provider_signing_sessions (
         id, envelope_id, signer_id, provider, level, state, base_sha256,
         revision_key, content_digest, secret_data, submitted_at, created_at,
@@ -268,21 +331,52 @@ export async function startProviderSigning(
       )
       VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9, $10, $11, $12)
     `,
-    [
-      sessionId,
-      context.envelope.id,
-      signer.id,
-      provider.id,
-      level,
-      context.envelope.revisionSha256 ?? null,
-      revisionKey,
-      revision.digest.toString("hex"),
-      sealSecret({ providerData: step.data, submission: input, token }, env),
-      submittedAt,
-      now,
-      now + SESSION_SECONDS,
-    ],
-  );
+      [
+        sessionId,
+        context.envelope.id,
+        signer.id,
+        providerId,
+        level,
+        context.envelope.revisionSha256 ?? null,
+        revisionKey,
+        revision.digest.toString("hex"),
+        sealSecret(
+          {
+            providerData: step.data,
+            submission: input,
+            token,
+            ...(mixedAccount ? { mixedAccount } : {}),
+          },
+          env,
+        ),
+        submittedAt,
+        now,
+        now + SESSION_SECONDS,
+      ],
+    );
+    return earlier;
+  }
+
+  let earlier;
+  try {
+    earlier = context.mixedSigning
+      ? await withTransaction(async (tx) => {
+          await lockMixedSigningBase(tx, token, context, storageService);
+          await assertMixedFirstSignerAccount(
+            context,
+            mixedAccount,
+            tx,
+            env,
+            true,
+          );
+          await allowMixedSigningWrites(tx);
+          return saveSession(tx);
+        }, database)
+      : await saveSession(database);
+  } catch (error) {
+    await storageService.deleteObject(revisionKey).catch(() => undefined);
+    throw error;
+  }
 
   // Only one trip to the provider at a time: an earlier one, in another tab,
   // can no longer finish.
@@ -355,6 +449,7 @@ export async function resumeProviderSigning(
   sessionId: string,
   query: URLSearchParams,
   {
+    authenticatedAccountFor,
     database = getDb(),
     env = process.env,
     localCms,
@@ -362,6 +457,7 @@ export async function resumeProviderSigning(
     storageService = createStorageService(),
     verifiedMethodsFor,
   }: {
+    authenticatedAccountFor?: () => Promise<MixedSigningAccountSession | null>;
     database?: DbPool;
     env?: EnvSource;
     localCms?: Buffer;
@@ -386,9 +482,12 @@ export async function resumeProviderSigning(
         sessions.secret_data AS "secretData",
         sessions.submitted_at AS "submittedAt",
         sessions.expires_at AS "expiresAt",
-        signers.name AS "signerName"
+        signers.name AS "signerName",
+        sessions.signer_id AS "signerId",
+        envelopes.mixed_signing_policy IS NOT NULL AS "mixedSigning"
       FROM provider_signing_sessions AS sessions
-      JOIN signers ON signers.id = sessions.signer_id
+      JOIN signers ON signers.id = sessions.signer_id AND signers.envelope_id = sessions.envelope_id
+      JOIN envelopes ON envelopes.id = sessions.envelope_id
       WHERE sessions.id = $1
     `,
     [sessionId],
@@ -426,6 +525,23 @@ export async function resumeProviderSigning(
     );
   }
 
+  let mixedAccount: MixedSigningAccountSession | null = null;
+  if (session.mixedSigning && secret.mixedAccount) {
+    mixedAccount = (await authenticatedAccountFor?.()) ?? null;
+    if (
+      !mixedAccount ||
+      mixedAccount.userId !== secret.mixedAccount.userId ||
+      mixedAccount.sessionId !== secret.mixedAccount.sessionId
+    ) {
+      // Someone with the challenge but not the initiating session cannot consume it.
+      throw new ProviderSigningError(
+        "La sesión no puede continuar.",
+        "failed",
+        null,
+      );
+    }
+  }
+
   // Each return claims the session before the provider is asked anything,
   // so the provider's one-time code is used once, and only the return that
   // claimed the session can fail it. A return that loses the claim stops
@@ -456,8 +572,37 @@ export async function resumeProviderSigning(
 
   const contentDigest = Buffer.from(session.contentDigest, "hex");
   let step;
+  let mixed: Awaited<
+    ReturnType<typeof prepareSignerSubmission>
+  >["context"]["mixedSigning"] = null;
 
   try {
+    if (session.mixedSigning) {
+      const { context } = await prepareSignerSubmission(
+        secret.token,
+        secret.submission,
+        {
+          database,
+          submittedAt: session.submittedAt,
+          verifiedMethods: verifiedMethodsFor(secret.token),
+        },
+      );
+      mixed = context.mixedSigning;
+      await assertMixedFirstSignerAccount(context, mixedAccount, database, env);
+      if (
+        !mixed ||
+        session.envelopeId !== context.envelope.id ||
+        session.signerId !== context.signer.id ||
+        session.provider !== "autofirma" ||
+        session.level !== "advanced" ||
+        session.baseSha256 !== (context.envelope.revisionSha256 ?? null)
+      ) {
+        throw new SigningMutationError(
+          "La sesión no coincide con el firmante o la revisión vigente.",
+          409,
+        );
+      }
+    }
     step = await provider.resume({
       contentDigest,
       data: secret.providerData,
@@ -468,6 +613,14 @@ export async function resumeProviderSigning(
     });
   } catch (error) {
     await failSession(session, database, storageService, "signing");
+    if (session.mixedSigning) {
+      console.warn("[signing] Mixed certificate return refused.");
+      throw new ProviderSigningError(
+        "No se pudo completar la firma con certificado.",
+        "failed",
+        secret.token,
+      );
+    }
     console.error(`[signing] ${provider.name} did not sign:`, error);
     throw new ProviderSigningError(
       error instanceof SigningProviderError ? error.message : "Signing failed.",
@@ -498,11 +651,23 @@ export async function resumeProviderSigning(
       level: session.level,
     });
 
-    if (
-      provider.id === "autofirma" &&
-      sha256Hex(checked.certificate.der) !==
-        autoFirmaCertificateFingerprint(env)
-    ) {
+    const certificateSha256 = sha256Hex(checked.certificate.der);
+    const pilotPin = autoFirmaCertificateFingerprint(env);
+    if (mixed) {
+      const boundFingerprint =
+        mixed.role === "provider"
+          ? mixed.policy.providerCertificateSha256
+          : mixed.policy.customerCertificateSha256;
+      if (!boundFingerprint)
+        throw new SignerSignatureError(
+          "No hay certificado vinculado a este firmante.",
+        );
+      await assertMixedCustomerCertificate(
+        checked.certificate,
+        { certificateSha256: boundFingerprint },
+        env,
+      );
+    } else if (provider.id === "autofirma" && certificateSha256 !== pilotPin) {
       throw new SignerSignatureError(
         "The signature was not made with the certificate approved for the AutoFirma pilot.",
       );
@@ -529,7 +694,9 @@ export async function resumeProviderSigning(
         );
         timestamped = true;
       } catch (error) {
-        console.warn("[signing] The signature timestamp failed:", error);
+        if (mixed)
+          console.warn("[signing] Mixed signature timestamp unavailable.");
+        else console.warn("[signing] The signature timestamp failed:", error);
       }
     }
 
@@ -555,9 +722,13 @@ export async function resumeProviderSigning(
       secret.submission,
       {
         database,
+        env,
+        mixedAccount,
         providerSignature: {
           baseSha256: session.baseSha256,
+          providerId: provider.id,
           evidence: {
+            ...(mixed ? { certificateSha256 } : {}),
             certificateIssuer: checked.issuer,
             certificateSerialNumber: checked.serialNumber,
             certificateSubject: checked.subject,
@@ -588,6 +759,14 @@ export async function resumeProviderSigning(
   } catch (error) {
     await failSession(session, database, storageService, "signing");
 
+    if (session.mixedSigning) {
+      console.warn("[signing] Mixed certificate completion refused.");
+      throw new ProviderSigningError(
+        "No se pudo validar o guardar la firma con certificado.",
+        error instanceof SignerNameError ? "name" : "failed",
+        secret.token,
+      );
+    }
     if (error instanceof SignerSignatureError) {
       console.error("[signing] The provider's signature was refused:", error);
       throw new ProviderSigningError(

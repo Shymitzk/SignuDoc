@@ -1,4 +1,15 @@
 import { randomUUID } from "node:crypto";
+import {
+  allowMixedSigningWrites,
+  configuredMixedProvider,
+  matchesMixedProviderIdentity,
+  matchesMixedSigningParties,
+  normalizeMixedProviderIdentity,
+  readMixedProviderAccount,
+  mixedSigningOptInSchema,
+  type MixedSigningOptIn,
+  type MixedSigningPolicy,
+} from "./mixed-signing.ts";
 
 import { buildBranding, type Branding } from "./branding.ts";
 import { removeUnclaimedEnvelopeCertificates } from "./certificate-cleanup.ts";
@@ -161,6 +172,7 @@ type CreateDraftEnvelopeInput = {
 };
 
 type SendDraftEnvelopeInput = {
+  mixedSigning?: MixedSigningOptIn;
   language?: SignerLocale;
   /** The API key that sent it, recorded in the audit trail. */
   apiKeyId?: string | null;
@@ -395,6 +407,7 @@ export type ReviewEnvelopeData = {
    * in the signers' own names. Null without one, or in Part 11 mode.
    */
   signingProvider: { name: string; advancedOnly?: boolean } | null;
+  mixedSigningAvailable?: boolean;
   copyRecipients: readonly CopyRecipientRecord[];
   disabledReason: string | null;
   envelopeId: string;
@@ -498,6 +511,7 @@ export type EnvelopeDetailData = {
    * How signers sign, when not with SignuDoc's own simple signature: for
    * example "Qualified electronic signatures through eID Easy".
    */
+  mixedSigning?: boolean;
   signatureTypeLabel: string | null;
   signers: readonly EnvelopeDetailSignerView[];
   status: EnvelopeRecord["status"];
@@ -1815,6 +1829,12 @@ function describeProviderSignature(metadata: unknown): string | null {
     return null;
   }
 
+  if (
+    (metadata as { mixedSigningMethod?: unknown }).mixedSigningMethod ===
+    "simple"
+  ) {
+    return "with an explicitly selected simple electronic signature";
+  }
   const signature = (metadata as { providerSignature?: unknown })
     .providerSignature;
 
@@ -2358,6 +2378,10 @@ export async function getEnvelopeDetailDataForUser(
     };
   }
 
+  const mixedSigning = Boolean(
+    auditEvents.findLast((event) => event.event === "sent")?.metadata
+      ?.mixedSigningPolicy,
+  );
   return {
     copyRecipients,
     createdAtLabel: formatLongDate(envelope.createdAt),
@@ -2378,7 +2402,10 @@ export async function getEnvelopeDetailDataForUser(
         : null,
     manualReminder,
     part11: Boolean(envelope.part11),
-    signatureTypeLabel: describeSignatureType(envelope),
+    mixedSigning,
+    signatureTypeLabel: mixedSigning
+      ? "Mixed signatures: first signer uses AutoFirma; second signer chooses how to sign"
+      : describeSignatureType(envelope),
     signers: signerViews,
     status: envelope.status,
     timeline,
@@ -2658,6 +2685,14 @@ export async function getReviewEnvelopeDataForUser(
   const provider = configuredSigningProvider();
   const part11Mode = (await readStoredSettings(database))?.part11Mode ?? false;
   const hasApprovers = signers.some((signer) => signer.role === "approver");
+  const mixedProvider = configuredMixedProvider();
+  const permittedMixedAccount =
+    mixedProvider?.userId === userId
+      ? await readMixedProviderAccount(database, userId)
+      : null;
+  const firstMixedSigner = [...signers].sort(
+    (a, b) => signingStepOf(a) - signingStepOf(b),
+  )[0];
   const approverProblem =
     hasApprovers && part11Mode ? PART11_APPROVER_MESSAGE : null;
   const disabledReason =
@@ -2667,6 +2702,17 @@ export async function getReviewEnvelopeDataForUser(
     defaultLanguage:
       (await readStoredSettings(database))?.signerLanguage ?? "en",
     canSend: !isEmpty && !disabledReason,
+    mixedSigningAvailable:
+      Boolean(
+        permittedMixedAccount?.verified &&
+        firstMixedSigner &&
+        matchesMixedProviderIdentity(permittedMixedAccount, firstMixedSigner),
+      ) &&
+      provider?.id === "autofirma" &&
+      !part11Mode &&
+      !hasApprovers &&
+      signers.length === 2 &&
+      !hasSharedSigningStep(signers),
     // Approvers approve on SignuDoc's own page, so a signing provider is
     // not offered alongside them (see sendDraftEnvelope).
     signingProvider:
@@ -2888,8 +2934,59 @@ export async function sendDraftEnvelope(
   // Signatures in the signers' own names need the install's signing
   // provider. Part 11 envelopes are signed with the signers' accounts, and
   // the two are not combined.
-  const signatureLevel = input.signatureLevel ?? "simple";
+  const signatureLevel =
+    input.mixedSigning !== undefined
+      ? "advanced"
+      : (input.signatureLevel ?? "simple");
   const hasApprovers = signers.some((signer) => signer.role === "approver");
+  let mixedPolicy: MixedSigningPolicy | null = null;
+  if (input.mixedSigning !== undefined) {
+    const optIn = mixedSigningOptInSchema.safeParse(input.mixedSigning);
+    const provider = configuredMixedProvider();
+    const pin = provider?.pin;
+    if (
+      !optIn.success ||
+      !pin ||
+      part11 ||
+      (input.delivery ?? "email") !== "email" ||
+      (input.signatureLevel !== undefined &&
+        input.signatureLevel !== "advanced") ||
+      !matchesMixedSigningParties(signers, optIn.data) ||
+      optIn.data.customerCertificateSha256 === pin
+    ) {
+      throw new EnvelopeMutationError(
+        "La firma mixta requiere AutoFirma, dos firmantes distintos en orden (sin aprobadores), invitación por correo y no admite Part 11. La huella del cliente debe ser distinta de la del primer firmante.",
+        400,
+      );
+    }
+    const account =
+      provider?.userId === userId
+        ? await readMixedProviderAccount(database, userId)
+        : null;
+    const first = signers.find(({ id }) => id === optIn.data.providerSignerId)!;
+    if (
+      !account?.verified ||
+      !matchesMixedProviderIdentity(account, first) ||
+      !matchesMixedProviderIdentity(account, {
+        email: input.senderEmail,
+        name: input.senderName,
+      })
+    ) {
+      throw new EnvelopeMutationError(
+        "La firma mixta exige que la cuenta autorizada y el primer firmante coincidan.",
+        403,
+      );
+    }
+    const identity = normalizeMixedProviderIdentity(account);
+    mixedPolicy = {
+      ...optIn.data,
+      senderUserId: userId,
+      providerCertificateSha256: pin,
+      providerAccountEmail: identity.email,
+      providerAccountName: identity.name,
+      version: 2,
+    };
+  }
 
   // Approvers are SignuDoc's own. In Part 11 mode an approval would be an
   // electronic signature with everything Part 11 asks of one, so the
@@ -2944,8 +3041,10 @@ export async function sendDraftEnvelope(
     }
 
     if (
-      signingProvider.id === "autofirma" &&
-      (signatureLevel !== "advanced" || signers.length !== 1)
+      mixedPolicy
+        ? signingProvider.id !== "autofirma"
+        : signingProvider.id === "autofirma" &&
+          (signatureLevel !== "advanced" || signers.length !== 1)
     ) {
       throw new EnvelopeMutationError(
         "The AutoFirma pilot requires one signer and an advanced signature.",
@@ -3086,6 +3185,7 @@ export async function sendDraftEnvelope(
 
   try {
     await withTransaction(async (tx) => {
+      if (mixedPolicy) await allowMixedSigningWrites(tx);
       const updatedEnvelope = await tx.query(
         `
           UPDATE envelopes
@@ -3097,6 +3197,7 @@ export async function sendDraftEnvelope(
             expiry_notified_at = NULL,
             reminder_interval_days = $6,
             language = $7
+            ${mixedPolicy ? ", signature_level = 'advanced', signature_provider = 'autofirma', mixed_signing_policy = $8" : ""}
           WHERE id = $3
             AND user_id = $4
             AND status = 'draft'
@@ -3109,6 +3210,7 @@ export async function sendDraftEnvelope(
           expiresAt,
           input.reminderIntervalDays ?? null,
           input.language ?? envelope.language ?? defaultLanguage,
+          ...(mixedPolicy ? [mixedPolicy] : []),
         ],
       );
 
@@ -3133,6 +3235,22 @@ export async function sendDraftEnvelope(
           "This envelope was changed while it was being sent. Check it and send it again.",
           409,
         );
+      }
+
+      if (mixedPolicy) {
+        const account = await readMixedProviderAccount(tx, userId, true);
+        if (
+          !account?.verified ||
+          !matchesMixedProviderIdentity(account, {
+            email: mixedPolicy.providerAccountEmail,
+            name: mixedPolicy.providerAccountName,
+          })
+        ) {
+          throw new EnvelopeMutationError(
+            "La identidad de la cuenta autorizada ha cambiado.",
+            409,
+          );
+        }
       }
 
       // Access codes and emailed codes are not part of that snapshot, and
@@ -3179,7 +3297,7 @@ export async function sendDraftEnvelope(
         [sentAt, envelopeId],
       );
 
-      if (signingProvider) {
+      if (signingProvider && !mixedPolicy) {
         await tx.query(
           `
             UPDATE envelopes
@@ -3280,6 +3398,18 @@ export async function sendDraftEnvelope(
             permittedUseConfirmed: true,
             permittedUseVersion: PERMITTED_USE_VERSION,
             ...(part11 ? { part11: true } : {}),
+            ...(mixedPolicy
+              ? {
+                  mixedSigningPolicy: {
+                    version: mixedPolicy.version,
+                    providerSignerId: mixedPolicy.providerSignerId,
+                    customerSignerId: mixedPolicy.customerSignerId,
+                    customerCertificateAvailable: Boolean(
+                      mixedPolicy.customerCertificateSha256,
+                    ),
+                  },
+                }
+              : {}),
             ...(signingProvider
               ? {
                   signatureLevel,
@@ -3362,6 +3492,15 @@ export async function sendDraftEnvelope(
     );
   } catch (error) {
     await withTransaction(async (tx) => {
+      if (mixedPolicy) {
+        await getEnvelopeByIdForUser(userId, envelopeId, tx, { lock: true });
+        const started = await queryOne(
+          tx,
+          `SELECT id FROM provider_signing_sessions WHERE envelope_id = $1 LIMIT 1`,
+          [envelopeId],
+        );
+        if (started) return; // The invite was usable; do not roll a mixed signing back to a draft.
+      }
       const revertedEnvelope = await tx.query(
         `
           UPDATE envelopes
@@ -3375,6 +3514,7 @@ export async function sendDraftEnvelope(
             signature_level = 'simple',
             signature_provider = NULL,
             updated_at = $1
+            ${mixedPolicy ? ", mixed_signing_policy = NULL" : ""}
           WHERE id = $2
             AND user_id = $3
             AND status = 'sent'
@@ -3448,12 +3588,19 @@ export async function sendDraftEnvelope(
         [envelopeId],
       );
     }, database).catch((rollbackError) => {
-      console.error(
-        `Failed to roll back sent envelope ${envelopeId} after email delivery failure:`,
-        rollbackError,
-      );
+      if (mixedPolicy) console.error("[signing] Mixed send rollback failed.");
+      else
+        console.error(
+          `Failed to roll back sent envelope ${envelopeId} after email delivery failure:`,
+          rollbackError,
+        );
     });
 
+    if (mixedPolicy)
+      throw new EnvelopeMutationError(
+        "No se pudo enviar la invitación de firma mixta.",
+        502,
+      );
     throw error;
   }
 
@@ -3684,6 +3831,7 @@ export async function correctSentEnvelopeSigner(
     const envelope = await queryOne<{
       delivery: string;
       expiresAt: number | null;
+      mixedSigning: boolean;
       part11: boolean;
       status: EnvelopeRecord["status"];
       title: string;
@@ -3695,6 +3843,7 @@ export async function correctSentEnvelopeSigner(
         SELECT
           delivery,
           expires_at AS "expiresAt",
+          mixed_signing_policy IS NOT NULL AS "mixedSigning",
           part11,
           status,
           title,
@@ -3722,6 +3871,13 @@ export async function correctSentEnvelopeSigner(
     // since the check above.
     if (envelope.delivery === "embedded") {
       throw new EnvelopeMutationError(EMBEDDED_SIGNER_CORRECTION_MESSAGE, 409);
+    }
+
+    if (envelope.mixedSigning) {
+      throw new EnvelopeMutationError(
+        "No se puede cambiar la identidad de los firmantes de un sobre de firma mixta ya enviado.",
+        409,
+      );
     }
 
     if (envelope.part11) {
@@ -4388,11 +4544,8 @@ async function voidSentEnvelopeOnce(
             },
             database,
           );
-        } catch (error) {
-          console.error(
-            `Failed to send void notification for envelope ${envelopeId} to ${signer.email}:`,
-            error,
-          );
+        } catch {
+          console.error("[signing] Envelope void notification failed.");
         }
       }),
     );

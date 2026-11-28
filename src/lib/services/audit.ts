@@ -226,7 +226,7 @@ async function insertChainedAuditEvent(
   };
   const rowHash = computeAuditRowHash(previousHash, fields);
 
-  await database.query(
+  const written = await database.query<{ mixedSigning: boolean }>(
     `
       INSERT INTO audit_events (
         id,
@@ -242,6 +242,7 @@ async function insertChainedAuditEvent(
         prev_hash,
         row_hash
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      RETURNING (SELECT mixed_signing_policy IS NOT NULL FROM envelopes WHERE id = $2) AS "mixedSigning"
     `,
     [
       id,
@@ -260,7 +261,12 @@ async function insertChainedAuditEvent(
   );
 
   afterCommit(database, () => {
-    logAuditRecord({ ...fields, rowHash, trail: "envelope" });
+    // Only the protected audit row keeps the evidence. Operational logs
+    // retain its reference, never the signer's subject, fingerprint or email.
+    const privateFields = written.rows?.[0]?.mixedSigning
+      ? { actorEmail: null, ipAddress: null, metadata: null, userAgent: null }
+      : {};
+    logAuditRecord({ ...fields, ...privateFields, rowHash, trail: "envelope" });
   });
 
   // In the same transaction, so a webhook exists exactly when its event does.
@@ -385,11 +391,8 @@ export async function recordEmailSent(
       },
       database,
     );
-  } catch (error) {
-    // The email went out; failing to note it must not undo anything.
-    console.error(
-      `Failed to record email delivery for envelope ${input.envelopeId}:`,
-      error,
-    );
+  } catch {
+    // The email went out; never log the payload of a database error here.
+    console.error("[signing] Could not record email delivery.");
   }
 }

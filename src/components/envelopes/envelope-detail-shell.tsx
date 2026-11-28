@@ -953,6 +953,7 @@ export function EnvelopeDetailShell({
                           {isOwnEnvelope &&
                           activeRecord.status === "sent" &&
                           !record.part11 &&
+                          !record.mixedSigning &&
                           (signer.status === "waiting" ||
                             signer.status === "pending") ? (
                             <button

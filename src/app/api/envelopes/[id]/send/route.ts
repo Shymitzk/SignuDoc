@@ -4,7 +4,7 @@ import { requireVerifiedSenderSession } from "@/lib/auth/route-session";
 import { getDb } from "@/lib/db/connection";
 import { EnvelopeMutationError, sendDraftEnvelope } from "@/lib/envelopes";
 import { sendEnvelopeOptionsSchema } from "@/lib/schemas/envelope";
-import { logRouteError } from "@/lib/security/logging";
+import { logRouteError, logSecurityEvent } from "@/lib/security/logging";
 import {
   applyRateLimit,
   buildRateLimitKey,
@@ -26,6 +26,7 @@ type SendEnvelopeRequest = {
   expiresInDays?: unknown;
   reminderIntervalDays?: unknown;
   signatureLevel?: unknown;
+  mixedSigning?: unknown;
   permittedUseConfirmed?: boolean;
 };
 
@@ -75,6 +76,7 @@ export async function POST(
     expiresInDays: body.expiresInDays ?? undefined,
     reminderIntervalDays: body.reminderIntervalDays ?? undefined,
     signatureLevel: body.signatureLevel ?? undefined,
+    mixedSigning: body.mixedSigning,
   });
 
   if (!options.success) {
@@ -96,6 +98,7 @@ export async function POST(
         expiresInDays: options.data.expiresInDays,
         reminderIntervalDays: options.data.reminderIntervalDays,
         signatureLevel: options.data.signatureLevel,
+        mixedSigning: options.data.mixedSigning,
         ipAddress,
         senderEmail: session.user.email,
         senderName:
@@ -118,13 +121,15 @@ export async function POST(
       );
     }
 
-    logRouteError(error, {
+    const failure = {
       category: "draft_envelope_send_failure",
       ipAddress,
       message: "Unexpected failure while sending an envelope.",
       path: getRequestPathname(request),
       userId: session.user.id,
-    });
+    };
+    if (body.mixedSigning !== undefined) logSecurityEvent("error", failure);
+    else logRouteError(error, failure);
 
     return NextResponse.json(
       { error: "Unable to send this envelope." },

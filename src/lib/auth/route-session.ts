@@ -6,6 +6,17 @@ import { getSettings } from "../settings.ts";
 import { needsTwoFactorSetup } from "../sign-in-security.ts";
 import { getClientIpAddress, getRequestPathname } from "../security/request.ts";
 
+/** Never use client-provided IDs as evidence of the first signer's session. */
+export async function mixedSigningAccountForRequest(request: Request) {
+  const session = await getAuthSessionFromHeaders(request.headers);
+  if (
+    !session?.user.emailVerified ||
+    (await needsTwoFactorSetup(await getSettings(), session.user))
+  )
+    return null;
+  return { userId: session.user.id, sessionId: session.session.id };
+}
+
 export async function requireVerifiedSenderSession(request: Request) {
   const session = await getAuthSessionFromHeaders(request.headers);
 

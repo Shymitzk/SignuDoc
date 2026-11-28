@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { mixedSigningAccountForRequest } from "@/lib/auth/route-session";
 
 import { MAX_JSON_BODY_BYTES, readBodyWithin } from "@/lib/api/body";
 import {
@@ -83,6 +84,7 @@ export async function POST(request: Request) {
       new URLSearchParams(),
       {
         localCms: signed.cms,
+        authenticatedAccountFor: () => mixedSigningAccountForRequest(request),
         requestMeta: {
           ipAddress,
           userAgent: getRequestUserAgent(request.headers),

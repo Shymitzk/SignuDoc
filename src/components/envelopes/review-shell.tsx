@@ -108,6 +108,8 @@ export function ReviewShell({
   );
   const [signatureLevel, setSignatureLevel] =
     useState<SignatureLevel>("simple");
+  const [mixedSigning, setMixedSigning] = useState(false);
+  const [customerFingerprint, setCustomerFingerprint] = useState("");
   const [isConfirmationOpen, setIsConfirmationOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [sendPhase, setSendPhase] = useState<SendPhase>("idle");
@@ -158,7 +160,19 @@ export function ReviewShell({
           expiresInDays: deadlineDays,
           permittedUseConfirmed: true,
           reminderIntervalDays: reminderDays,
-          ...(record?.signingProvider ? { signatureLevel } : {}),
+          ...(record?.mixedSigningAvailable && mixedSigning
+            ? {
+                mixedSigning: {
+                  providerSignerId: mixedParties?.[0]?.id,
+                  customerSignerId: mixedParties?.[1]?.id,
+                  ...(customerFingerprint
+                    ? { customerCertificateSha256: customerFingerprint }
+                    : {}),
+                },
+              }
+            : record?.signingProvider
+              ? { signatureLevel }
+              : {}),
         }),
         headers: {
           "content-type": "application/json",
@@ -250,6 +264,13 @@ export function ReviewShell({
   const disabledReason = record.disabledReason ?? null;
   const firstSigner = activeRecord.signers[0];
   const stepOf = (signer: ReviewSigner) => signer.step ?? signer.order;
+  const mixedParties = record.mixedSigningAvailable
+    ? [...activeRecord.signers].sort((a, b) => stepOf(a) - stepOf(b))
+    : null;
+  const invalidCustomerFingerprint =
+    mixedSigning &&
+    customerFingerprint !== "" &&
+    !/^[a-f0-9]{64}$/.test(customerFingerprint);
   const firstStep = firstSigner ? stepOf(firstSigner) : 1;
   // Everyone in the first step is invited when the envelope is sent.
   const firstStepNames = activeRecord.signers
@@ -262,7 +283,10 @@ export function ReviewShell({
   // those signers cannot sign at the same time.
   const providerLevelBlocked =
     signsAtTheSameTime && signatureLevel !== "simple";
-  const canSend = Boolean(record.canSend) && !providerLevelBlocked;
+  const canSend =
+    Boolean(record.canSend) &&
+    !providerLevelBlocked &&
+    !invalidCustomerFingerprint;
 
   return (
     <div className="space-y-5">
@@ -483,6 +507,51 @@ export function ReviewShell({
               </p>
             </div>
 
+            {mixedParties ? (
+              <div className="well mt-4 space-y-3 p-4">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={mixedSigning}
+                    disabled={sendPhase === "sending" || Boolean(notice)}
+                    onChange={(event) => setMixedSigning(event.target.checked)}
+                  />
+                  Activar firma mixta para este sobre
+                </label>
+                {mixedSigning ? (
+                  <>
+                    <p className="text-sm">
+                      {mixedParties[0]?.name} debe firmar primero con AutoFirma
+                      y el certificado autorizado. Después,{" "}
+                      {mixedParties[1]?.name} debe elegir expresamente cómo
+                      firmar.
+                    </p>
+                    <label className="grid gap-1 text-sm">
+                      Huella SHA-256 pública del certificado del segundo
+                      firmante (opcional)
+                      <input
+                        type="text"
+                        className="field-input font-mono"
+                        value={customerFingerprint}
+                        aria-invalid={invalidCustomerFingerprint}
+                        autoComplete="off"
+                        spellCheck={false}
+                        disabled={sendPhase === "sending" || Boolean(notice)}
+                        onChange={(event) =>
+                          setCustomerFingerprint(event.target.value)
+                        }
+                      />
+                    </label>
+                    <p className="text-sm">
+                      Introduce 64 caracteres hexadecimales en minúsculas, sin
+                      separadores. Sin huella, al cliente solo se le ofrece
+                      firma simple.
+                    </p>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+
             {record.signingProvider ? (
               <div className="well mt-4 p-4">
                 <label className="grid gap-1.5">
@@ -565,12 +634,14 @@ export function ReviewShell({
           onCancel={closeConfirmation}
           onConfirm={handleConfirmSend}
           signatureType={
-            record.signingProvider && signatureLevel !== "simple"
-              ? describeSignatureLevel(
-                  signatureLevel,
-                  record.signingProvider.name,
-                )
-              : null
+            mixedSigning && mixedParties
+              ? "Firma mixta: AutoFirma obligatoria primero; el cliente después elige su método."
+              : record.signingProvider && signatureLevel !== "simple"
+                ? describeSignatureLevel(
+                    signatureLevel,
+                    record.signingProvider.name,
+                  )
+                : null
           }
           approverCount={
             activeRecord.signers.filter((signer) => signer.role === "approver")

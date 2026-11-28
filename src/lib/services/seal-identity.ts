@@ -10,6 +10,9 @@ import {
 
 import { PDFDocument } from "pdf-lib";
 
+import { appendRevision } from "./pdf-revision.ts";
+import { fillSignature } from "./pdf-incremental.ts";
+
 import { getDb, withTransaction, type DbPool } from "../db/connection.ts";
 import type { Branding } from "../branding.ts";
 import { getBranding } from "../settings.ts";
@@ -26,6 +29,7 @@ import {
   type ValidationFetch,
 } from "./pdf-ltv.ts";
 import {
+  buildCadesSignature,
   createSelfSignedSealIdentity,
   requestDocumentTimestamp,
   saveSealedPdf,
@@ -348,6 +352,7 @@ async function withLongTermValidation(
   timestampUrl: string | null,
   fetch: ValidationFetch | undefined,
   whose: "seal" | "signers" = "seal",
+  privateDiagnostics = false,
 ): Promise<Uint8Array> {
   try {
     const result = await addLongTermValidation(sealed, {
@@ -358,27 +363,72 @@ async function withLongTermValidation(
     });
 
     if (result.revoked.length > 0) {
-      console.error(
-        whose === "seal"
-          ? `[seal] A certificate authority says these certificates are revoked: ${result.revoked.join("; ")}. Readers will not accept the seal. Replace SEAL_P12_BASE64.`
-          : `[seal] A certificate authority says these signers' certificates are revoked: ${result.revoked.join("; ")}. Readers will not accept those signatures.`,
-      );
+      if (privateDiagnostics)
+        console.error(
+          "[seal] Mixed document revocation evidence reported a revoked certificate.",
+        );
+      else
+        console.error(
+          whose === "seal"
+            ? `[seal] A certificate authority says these certificates are revoked: ${result.revoked.join("; ")}. Readers will not accept the seal. Replace SEAL_P12_BASE64.`
+            : `[seal] A certificate authority says these signers' certificates are revoked: ${result.revoked.join("; ")}. Readers will not accept those signatures.`,
+        );
     }
 
     if (result.problems.length > 0) {
-      console.warn(
-        `[seal] Long-term validation is incomplete: ${result.problems.join(" ")}`,
-      );
+      if (privateDiagnostics)
+        console.warn("[seal] Mixed document long-term evidence is incomplete.");
+      else
+        console.warn(
+          `[seal] Long-term validation is incomplete: ${result.problems.join(" ")}`,
+        );
     }
 
     return result.bytes;
   } catch (error) {
-    console.error(
-      "[seal] Adding long-term validation failed; keeping the seal without it.",
-      error,
-    );
+    if (privateDiagnostics)
+      console.warn("[seal] Mixed document long-term evidence unavailable.");
+    else
+      console.error(
+        "[seal] Adding long-term validation failed; keeping the seal without it.",
+        error,
+      );
     return sealed;
   }
+}
+
+/** Seal a mixed document as the installation, never as its simple signer. */
+export async function sealMixedSigningRevision(
+  revision: Uint8Array,
+  identity: SealIdentity,
+  branding: Branding,
+  env: EnvSource = process.env,
+): Promise<Uint8Array> {
+  const name = branding.organizationName ?? branding.productName;
+  const prepared = await appendRevision(revision, {
+    signature: {
+      fieldName: `SignuDocInstallSeal-${randomUUID()}`,
+      name,
+      reason: `${branding.productName} installation seal; not a signer certificate`,
+      signingTime: new Date(),
+    },
+  });
+  if (!prepared.signedContent) throw new Error("Missing seal contents");
+  const timestampUrl = readEnv(env, "SEAL_TIMESTAMP_URL") ?? null;
+  let cms: Uint8Array;
+  try {
+    cms = await buildCadesSignature(prepared.signedContent, identity, {
+      timestampUrl,
+    });
+  } catch (error) {
+    if (!timestampUrl) throw error;
+    console.warn("[seal] Mixed installation seal timestamp unavailable.");
+    cms = await buildCadesSignature(prepared.signedContent, identity);
+  }
+  return finishSignerSignedPdf(
+    fillSignature(prepared.bytes, Buffer.from(cms)),
+    { env, privateDiagnostics: true },
+  );
 }
 
 /**
@@ -393,13 +443,19 @@ export async function finishSignerSignedPdf(
   {
     env = process.env,
     fetch,
-  }: { env?: EnvSource; fetch?: ValidationFetch } = {},
+    privateDiagnostics = false,
+  }: {
+    env?: EnvSource;
+    fetch?: ValidationFetch;
+    privateDiagnostics?: boolean;
+  } = {},
 ): Promise<Uint8Array> {
   return withLongTermValidation(
     revision,
     readEnv(env, "SEAL_TIMESTAMP_URL") ?? null,
     fetch,
     "signers",
+    privateDiagnostics,
   );
 }
 

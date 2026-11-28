@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { requireVerifiedSenderSession } from "@/lib/auth/route-session";
 import { getDb } from "@/lib/db/connection";
 import { EnvelopeMutationError, voidSentEnvelope } from "@/lib/envelopes";
-import { logRouteError } from "@/lib/security/logging";
+import { logSecurityEvent } from "@/lib/security/logging";
 import {
   applyRateLimit,
   buildRateLimitKey,
@@ -89,7 +89,7 @@ export async function POST(
       );
     }
 
-    logRouteError(error, {
+    logSecurityEvent("error", {
       category: "sent_envelope_void_failure",
       ipAddress,
       message: "Unexpected failure while voiding an envelope.",

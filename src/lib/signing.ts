@@ -1,6 +1,19 @@
 import type { AccountVerificationFailure } from "./signing-verification-messages.ts";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
+import {
+  allowMixedSigningWrites,
+  configuredMixedProvider,
+  matchesMixedProviderIdentity,
+  matchesMixedSigningParties,
+  readMixedProviderAccount,
+  type MixedSigningAccountSession,
+  parseMixedSigningPolicy,
+  type MixedSigningMethod,
+  type MixedSigningPolicy,
+} from "./mixed-signing.ts";
+import { prepareSimpleSignerRevision } from "./services/pdf-revision.ts";
+import { sha256Hex } from "./services/pdf-seal.ts";
 
 import { buildBranding, type Branding } from "./branding.ts";
 import { removeUnclaimedEnvelopeCertificates } from "./certificate-cleanup.ts";
@@ -83,6 +96,7 @@ import { hashOpaqueToken } from "./services/opaque-tokens.ts";
 import {
   finalizeEnvelope,
   findTypedValueTooLongForField,
+  loadIncrementalInstallSealer,
   loadInstallSealer,
   storeEnvelopeCertificatePdf,
   storeRecipientEnvelopeCertificatePdf,
@@ -105,7 +119,7 @@ import {
   RECIPIENT_DOWNLOAD_LINK_TTL_SECONDS,
   type FieldType,
 } from "./types/domain.ts";
-import { getEnv } from "./utils/env.ts";
+import { getEnv, type EnvSource } from "./utils/env.ts";
 import { escapeHtml } from "./utils/html.ts";
 import {
   isEnvelopeExpired,
@@ -162,6 +176,8 @@ type SigningEnvelopeRow = {
   id: string;
   pageCount: number;
   part11: boolean;
+  delivery: string;
+  mixedSigningPolicy: unknown;
   revisionKey: string | null;
   revisionSha256: string | null;
   sentAt: number | null;
@@ -242,6 +258,10 @@ type SenderRow = {
 
 type ResolvedSigningContext = {
   envelope: ReturnType<typeof envelopeRecordSchema.parse>;
+  mixedSigning: {
+    policy: MixedSigningPolicy;
+    role: "provider" | "customer";
+  } | null;
   fields: Array<ReturnType<typeof fieldRecordSchema.parse>>;
   pages: Array<ReturnType<typeof envelopePageSchema.parse>>;
   sender: SenderRow;
@@ -251,6 +271,7 @@ type ResolvedSigningContext = {
 
 /** What a signer's own certificate showed, kept in the audit trail. */
 export type ProviderSignatureEvidence = {
+  certificateSha256?: string;
   certificateIssuer: string;
   certificateSerialNumber: string;
   certificateSubject: string;
@@ -270,6 +291,7 @@ export type ProviderSignatureEvidence = {
  * PDF of its own. See provider-signing.ts.
  */
 export type ProviderSignatureCompletion = {
+  providerId?: string;
   /** The revision this one was added to, as it was when the signer began. */
   baseSha256: string | null;
   evidence: ProviderSignatureEvidence;
@@ -281,6 +303,8 @@ export type ProviderSignatureCompletion = {
 
 type SubmitSigningOptions = {
   database?: DbPool;
+  mixedAccount?: MixedSigningAccountSession | null;
+  env?: EnvSource;
   emailService?: EmailService;
   /** Set when a signing provider signed: see provider-signing.ts. */
   providerSignature?: ProviderSignatureCompletion;
@@ -669,6 +693,8 @@ async function getEnvelopeRow(
           source_pdf_hash AS "sourcePdfHash",
           page_count AS "pageCount",
           part11,
+          delivery,
+          mixed_signing_policy AS "mixedSigningPolicy",
           signature_level AS "signatureLevel",
           signature_provider AS "signatureProvider",
           revision_key AS "revisionKey",
@@ -1115,6 +1141,8 @@ function buildSignedAuditEvent(input: {
   authMethods: readonly SignerCheckMethod[];
   embedded?: { apiKeyName: string | null; origin: string | null } | null;
   envelopeId: string;
+  mixedSigningMethod?: MixedSigningMethod | null;
+  mixedProviderAccountId?: string;
   part11?: Part11SignatureRecord | null;
   providerSignature?: ProviderSignatureEvidence | null;
   signatureMethods: readonly string[];
@@ -1143,6 +1171,12 @@ function buildSignedAuditEvent(input: {
       signingStep: signingStepOf(input.signer),
       ...(approval ? { role: "approver" } : {}),
       authMethods: [...input.authMethods],
+      ...(input.mixedSigningMethod
+        ? { mixedSigningMethod: input.mixedSigningMethod }
+        : {}),
+      ...(input.mixedProviderAccountId
+        ? { mixedProviderAccountId: input.mixedProviderAccountId }
+        : {}),
       signatureMethods: [...input.signatureMethods],
       timezoneOffsetMinutes: input.timezoneOffsetMinutes,
       ...(input.embedded ? { embedded: input.embedded } : {}),
@@ -1974,13 +2008,21 @@ export async function recordSignerConsent(
   token: string,
   input: unknown,
   {
+    authenticatedAccountFor,
     database = getDb(),
     requestMeta = {},
     verifiedMethods = [],
-  }: SubmitSigningOptions = {},
+  }: SubmitSigningOptions & {
+    authenticatedAccountFor?: () => Promise<MixedSigningAccountSession | null>;
+  } = {},
 ): Promise<{ consentedAt: number }> {
   const parsed = signerConsentRequestSchema.parse(input);
   const context = await resolveSigningContext(token, { database });
+  const mixedAccount =
+    context.mixedSigning?.role === "provider"
+      ? ((await authenticatedAccountFor?.()) ?? null)
+      : null;
+  await assertMixedFirstSignerAccount(context, mixedAccount, database);
   const { state } = await assertSignerChecksPassed(
     context,
     verifiedMethods,
@@ -2012,6 +2054,16 @@ export async function recordSignerConsent(
   const statement = buildConsentStatement(getSignerLocale(context));
 
   await withTransaction(async (tx) => {
+    if (context.mixedSigning) {
+      await lockSentEnvelope(context.envelope.id, tx);
+      await assertMixedFirstSignerAccount(
+        context,
+        mixedAccount,
+        tx,
+        process.env,
+        true,
+      );
+    }
     const updated = await tx.query(
       `
         UPDATE signers
@@ -2060,6 +2112,9 @@ export async function recordSignerConsent(
         ipAddress: requestMeta.ipAddress ?? null,
         metadata: {
           ...signerAuditMetadata(context),
+          ...(mixedAccount
+            ? { mixedProviderAccountId: mixedAccount.userId }
+            : {}),
           disclosureVersion,
           disclosureLanguage: disclosure.language,
           language: parsed.language,
@@ -2198,8 +2253,55 @@ async function resolveSigningContext(
     throw new SigningAccessError("expired");
   }
 
+  let mixedSigning: ResolvedSigningContext["mixedSigning"] = null;
+  if (envelopeRow.mixedSigningPolicy != null) {
+    const parsed = parseMixedSigningPolicy(envelopeRow.mixedSigningPolicy);
+    if (
+      !parsed.success ||
+      envelopeRow.part11 ||
+      envelopeRow.delivery !== "email" ||
+      envelopeRow.signatureProvider !== "autofirma" ||
+      envelopeRow.signatureLevel !== "advanced" ||
+      parsed.data.senderUserId !== envelopeRow.userId ||
+      parsed.data.customerCertificateSha256 ===
+        parsed.data.providerCertificateSha256 ||
+      !matchesMixedSigningParties(signers, parsed.data)
+    ) {
+      throw new SigningAccessError("expired");
+    }
+
+    const role =
+      signer.id === parsed.data.providerSignerId ? "provider" : "customer";
+    const provider = signers.find(
+      (entry) => entry.id === parsed.data.providerSignerId,
+    )!;
+    const customer = signers.find(
+      (entry) => entry.id === parsed.data.customerSignerId,
+    )!;
+    if (
+      !matchesMixedProviderIdentity(provider, {
+        email: parsed.data.providerAccountEmail,
+        name: parsed.data.providerAccountName,
+      })
+    )
+      throw new SigningAccessError("expired");
+    if (
+      role === "provider"
+        ? customer.status !== "pending" ||
+          envelopeRow.revisionKey != null ||
+          envelopeRow.revisionSha256 != null
+        : provider.status !== "signed" ||
+          !envelopeRow.revisionKey ||
+          !envelopeRow.revisionSha256
+    ) {
+      throw new SigningAccessError("expired");
+    }
+    mixedSigning = { policy: parsed.data, role };
+  }
+
   return {
     envelope: mapEnvelopeRow(envelopeRow),
+    mixedSigning,
     fields: (await listFieldRows(envelopeRow.id, database)).map(mapFieldRow),
     pages: (await listPageRows(envelopeRow.id, database)).map(mapPageRow),
     sender,
@@ -2260,6 +2362,7 @@ export async function getSigningPayloadForToken(
   const visibleFields = await Promise.all(
     context.fields
       .filter((field) => {
+        if (context.mixedSigning?.role === "customer") return false;
         const fieldSigner = signersById.get(field.signerId);
 
         // What the signers of earlier steps entered. Someone signing at the
@@ -2325,9 +2428,20 @@ export async function getSigningPayloadForToken(
             ),
           }
         : null,
+    ...(context.mixedSigning?.role === "customer"
+      ? {
+          mixedCustomerChoice: {
+            certificateAvailable: Boolean(
+              context.mixedSigning.policy.customerCertificateSha256,
+            ),
+          },
+        }
+      : {}),
     providerSignature:
-      context.envelope.signatureLevel === "advanced" ||
-      context.envelope.signatureLevel === "qualified"
+      (context.envelope.signatureLevel === "advanced" ||
+        context.envelope.signatureLevel === "qualified") &&
+      (context.mixedSigning?.role !== "customer" ||
+        context.mixedSigning.policy.customerCertificateSha256)
         ? {
             level: context.envelope.signatureLevel,
             providerName:
@@ -2449,6 +2563,7 @@ async function commitProviderRevision(
   envelopeId: string,
   completion: ProviderSignatureCompletion,
   now: number,
+  signerId: string,
 ): Promise<string | null> {
   // Locked, so the revision read here is the one the update below replaces.
   // The lock an UPDATE takes, as in lockSentEnvelope: a stronger one would
@@ -2482,9 +2597,21 @@ async function commitProviderRevision(
     `
       UPDATE provider_signing_sessions
       SET state = 'completed', completed_at = $1, secret_data = ''
-      WHERE id = $2 AND envelope_id = $3 AND state = 'signing'
+      WHERE id = $2 AND envelope_id = $3 AND state = 'signing' AND signer_id = $4
+        AND ($5::text IS NULL OR provider = $5) AND level = $6
+        AND base_sha256 IS NOT DISTINCT FROM $7
+        AND revision_key = $8 AND expires_at >= floor(extract(epoch FROM clock_timestamp()))
     `,
-    [now, completion.sessionId, envelopeId],
+    [
+      now,
+      completion.sessionId,
+      envelopeId,
+      signerId,
+      completion.providerId ?? null,
+      completion.evidence.level,
+      completion.baseSha256,
+      completion.revision.key,
+    ],
   );
 
   if (session.rowCount !== 1) {
@@ -2532,6 +2659,136 @@ async function assertStillSignersTurn(
 }
 
 type SigningContext = Awaited<ReturnType<typeof resolveSigningContext>>;
+
+export async function assertMixedFirstSignerAccount(
+  context: SigningContext,
+  session: MixedSigningAccountSession | null,
+  database: DbExecutor,
+  env: EnvSource = process.env,
+  lock = false,
+) {
+  if (context.mixedSigning?.role !== "provider") return;
+  const { policy } = context.mixedSigning;
+  const configured = configuredMixedProvider(env);
+  const refused = () =>
+    new SigningMutationError(
+      "Inicia sesión con la cuenta autorizada antes de firmar con AutoFirma.",
+      403,
+    );
+  if (
+    !session ||
+    !configured ||
+    session.userId !== policy.senderUserId ||
+    configured.userId !== policy.senderUserId ||
+    configured.pin !== policy.providerCertificateSha256
+  )
+    throw refused();
+  const account = await readMixedProviderAccount(
+    database,
+    session.userId,
+    lock,
+  );
+  if (
+    !account?.verified ||
+    !matchesMixedProviderIdentity(account, {
+      email: policy.providerAccountEmail,
+      name: policy.providerAccountName,
+    })
+  )
+    throw refused();
+  const active = await queryOne(
+    database,
+    `SELECT id FROM public.session WHERE id = $1
+    AND "userId" = $2 AND "expiresAt" > clock_timestamp() ${lock ? "FOR SHARE NOWAIT" : ""}`,
+    [session.sessionId, session.userId],
+  );
+  if (!active) throw refused();
+}
+
+function mixedMethodFor(
+  context: SigningContext,
+  requested: MixedSigningMethod | undefined,
+): MixedSigningMethod | null {
+  if (context.mixedSigning?.role === "provider") {
+    if (requested !== undefined && requested !== "certificate") {
+      throw new SigningMutationError(
+        "El primer firmante debe usar AutoFirma.",
+        409,
+      );
+    }
+    return "certificate";
+  }
+  if (context.mixedSigning?.role === "customer") {
+    if (
+      !requested ||
+      (requested === "certificate" &&
+        !context.mixedSigning.policy.customerCertificateSha256)
+    ) {
+      throw new SigningMutationError(
+        "Elige expresamente un método de firma disponible.",
+        409,
+      );
+    }
+    return requested;
+  }
+  if (requested !== undefined) {
+    throw new SigningMutationError("Este sobre no ofrece firma mixta.", 409);
+  }
+  return null;
+}
+
+export async function getVerifiedMixedSigningBase(
+  context: SigningContext,
+  storage: StorageService,
+) {
+  const { envelope, mixedSigning } = context;
+  if (!mixedSigning) throw new Error("Expected a mixed signing policy");
+  const key =
+    mixedSigning.role === "customer"
+      ? envelope.revisionKey
+      : envelope.sourcePdfKey;
+  const sha =
+    mixedSigning.role === "customer"
+      ? envelope.revisionSha256
+      : envelope.sourcePdfHash;
+  if (!key || !sha)
+    throw new SigningMutationError(t("en", "error.documentChanged"), 409);
+  const object = await storage.getObject(key);
+  if (sha256Hex(object.body) !== sha) {
+    throw new SigningMutationError(t("en", "error.documentChanged"), 409);
+  }
+  return object;
+}
+
+/** Re-check the signing link, policy and base while holding the envelope. */
+export async function lockMixedSigningBase(
+  tx: DbExecutor,
+  token: string,
+  context: SigningContext,
+  storage: StorageService,
+) {
+  await lockSentEnvelope(context.envelope.id, tx);
+  const current = await resolveSigningContext(token, { database: tx });
+  if (
+    !current.signer.id ||
+    current.envelope.id !== context.envelope.id ||
+    current.signer.id !== context.signer.id ||
+    JSON.stringify(current.mixedSigning) !==
+      JSON.stringify(context.mixedSigning) ||
+    current.envelope.sourcePdfHash !== context.envelope.sourcePdfHash ||
+    current.envelope.sourcePdfKey !== context.envelope.sourcePdfKey ||
+    current.envelope.revisionSha256 !== context.envelope.revisionSha256 ||
+    current.envelope.revisionKey !== context.envelope.revisionKey
+  ) {
+    throw new SigningMutationError(t("en", "error.documentChanged"), 409);
+  }
+  await lockSignerForPresentedToken(tx, {
+    envelopeId: current.envelope.id,
+    signerId: current.signer.id,
+    tokenHash: hashOpaqueToken(token),
+  });
+  return getVerifiedMixedSigningBase(current, storage);
+}
 
 /**
  * Refuses an answer too long to be read in its box on the finished document,
@@ -2867,6 +3124,8 @@ async function submitSigningOnce(
   {
     database = getDb(),
     emailService: givenEmailService,
+    mixedAccount = null,
+    env = process.env,
     providerSignature,
     requestMeta = {},
     storageService: givenStorageService,
@@ -2882,11 +3141,18 @@ async function submitSigningOnce(
       }
     : signingSubmissionSchema.parse(input);
   const context = await resolveSigningContext(token, { database });
+  const mixedMethod = mixedMethodFor(context, parsedInput.mixedSigningMethod);
   // Signed inside another app: no email to the next signer, and the
   // evidence says where.
   const embedded = context.signer.id
     ? await readEmbedEvidence(context.envelope.id, context.signer.id, database)
     : null;
+  if (context.mixedSigning && embedded) {
+    throw new SigningMutationError(
+      "La firma mixta no admite firma integrada.",
+      409,
+    );
+  }
   const doneRedirectPath = embedded?.origin
     ? `/embed/sign/${encodeURIComponent(token)}/done?${new URLSearchParams({ origin: embedded.origin, title: context.envelope.title, ...(approval ? { approved: "1" } : {}) }).toString()}`
     : getSigningDoneRedirectPath(token, context.envelope.title, approval);
@@ -2919,7 +3185,9 @@ async function submitSigningOnce(
   // signer's provider, never by a plain submit, and the other way round.
   if (approval) {
     // Nothing to check: no provider is involved in an approval.
-  } else if ((context.envelope.signatureLevel ?? "simple") === "simple") {
+  } else if (
+    (mixedMethod ?? context.envelope.signatureLevel ?? "simple") === "simple"
+  ) {
     if (providerSignature) {
       throw new SigningMutationError(
         t(getSignerLocale(context), "error.notProviderSigned"),
@@ -2931,6 +3199,30 @@ async function submitSigningOnce(
       t(getSignerLocale(context), "error.providerRequired"),
       409,
     );
+  }
+
+  if (context.mixedSigning && providerSignature) {
+    await assertMixedFirstSignerAccount(context, mixedAccount, database, env);
+    const { policy, role } = context.mixedSigning;
+    const expected =
+      role === "provider"
+        ? policy.providerCertificateSha256
+        : policy.customerCertificateSha256;
+    if (
+      !expected ||
+      providerSignature.providerId !== "autofirma" ||
+      providerSignature.evidence.level !== "advanced" ||
+      providerSignature.evidence.certificateSha256 !== expected ||
+      providerSignature.baseSha256 !==
+        (context.envelope.revisionSha256 ?? null) ||
+      sha256Hex(providerSignature.revision.bytes) !==
+        providerSignature.revision.sha256
+    ) {
+      throw new SigningMutationError(
+        "La firma no coincide con la política o con la revisión vigente.",
+        409,
+      );
+    }
   }
 
   const signerChecks = await assertSignerChecksPassed(
@@ -2961,6 +3253,7 @@ async function submitSigningOnce(
   const submittedAt = providerSignature?.submittedAt ?? routedAt;
   // The revision this signer's replaces, deleted once the change is saved.
   let replacedRevisionKey: string | null = null;
+  let supersededSessionKeys: string[] = [];
   const {
     currentSignerFields,
     currentSignerId,
@@ -3012,6 +3305,11 @@ async function submitSigningOnce(
       authMethods: signerChecks.passed,
       embedded,
       envelopeId: context.envelope.id,
+      mixedSigningMethod: mixedMethod,
+      mixedProviderAccountId:
+        context.mixedSigning?.role === "provider"
+          ? mixedAccount?.userId
+          : undefined,
       part11: part11Signature,
       providerSignature: providerSignature?.evidence ?? null,
       signatureMethods: [
@@ -3066,6 +3364,17 @@ async function submitSigningOnce(
         }
 
         nextSignerDeadline = lockedEnvelope.expiresAt;
+        if (context.mixedSigning) {
+          await lockMixedSigningBase(tx, token, context, storageService);
+          await assertMixedFirstSignerAccount(
+            context,
+            mixedAccount,
+            tx,
+            env,
+            true,
+          );
+          await allowMixedSigningWrites(tx);
+        }
 
         if (providerSignature) {
           replacedRevisionKey = await commitProviderRevision(
@@ -3073,6 +3382,7 @@ async function submitSigningOnce(
             context.envelope.id,
             providerSignature,
             routedAt,
+            currentSignerId,
           );
         }
 
@@ -3272,10 +3582,13 @@ async function submitSigningOnce(
             database,
           );
         } catch (error) {
-          console.error(
-            `Failed to send next signer invitation for envelope ${context.envelope.id} to ${nextSignerDelivery.email}:`,
-            error,
-          );
+          if (context.mixedSigning)
+            console.error("[signing] Mixed customer invitation failed.");
+          else
+            console.error(
+              `Failed to send next signer invitation for envelope ${context.envelope.id} to ${nextSignerDelivery.email}:`,
+              error,
+            );
         }
       }
 
@@ -3330,6 +3643,10 @@ async function submitSigningOnce(
     // The seal's key and the install's name, read before the transaction:
     // sealing inside it then needs no second connection from the pool.
     const seal = await loadInstallSealer();
+    const incrementalSeal =
+      mixedMethod === "simple"
+        ? await loadIncrementalInstallSealer()
+        : undefined;
     // Set once this submission may have stored the final files.
     let finalArtifactsStored = false;
     let finalArtifacts: Awaited<ReturnType<typeof finalizeEnvelope>>;
@@ -3365,6 +3682,50 @@ async function submitSigningOnce(
           throw new SigningRouteChangedError();
         }
 
+        let signedRevision = providerSignature?.revision.bytes;
+        if (context.mixedSigning) {
+          await allowMixedSigningWrites(tx);
+          const base = await lockMixedSigningBase(
+            tx,
+            token,
+            context,
+            storageService,
+          );
+          if (mixedMethod === "simple") {
+            const superseded = await tx.query<{ revisionKey: string }>(
+              `UPDATE provider_signing_sessions SET state = 'failed', secret_data = ''
+               WHERE envelope_id = $1 AND signer_id = $2 AND state = 'pending'
+               RETURNING revision_key AS "revisionKey"`,
+              [context.envelope.id, currentSignerId],
+            );
+            supersededSessionKeys = superseded.rows.map(
+              (row) => row.revisionKey,
+            );
+            signedRevision = await prepareSimpleSignerRevision(base.body, {
+              fields: completedFields.filter(
+                (field) => field.signerId === currentSignerId,
+              ),
+              images: new Map(
+                drawnSignatureUploads.map((upload) => [
+                  upload.imageKey,
+                  upload.body,
+                ]),
+              ),
+              pages: context.pages,
+            });
+          } else if (
+            !signedRevision ||
+            !Buffer.from(signedRevision.subarray(0, base.body.length)).equals(
+              base.body,
+            )
+          ) {
+            throw new SigningMutationError(
+              t(getSignerLocale(context), "error.documentChanged"),
+              409,
+            );
+          }
+        }
+
         // The audit trail the certificate shows, read with the envelope and
         // its audit chain held: an event recorded since the link was opened
         // (a view, an email, a reminder) is on it, and one recorded from
@@ -3395,7 +3756,9 @@ async function submitSigningOnce(
           },
           {
             seal,
-            signedRevision: providerSignature?.revision.bytes,
+            signedRevision,
+            privateDiagnostics: Boolean(context.mixedSigning),
+            incrementalSeal,
             storageService,
           },
         );
@@ -3406,6 +3769,7 @@ async function submitSigningOnce(
             context.envelope.id,
             providerSignature,
             routedAt,
+            currentSignerId,
           );
         }
 
@@ -3541,13 +3905,37 @@ async function submitSigningOnce(
       }, database);
       signingStatePersisted = true;
       await deleteReplacedRevision(replacedRevisionKey, storageService);
+      await Promise.all(
+        supersededSessionKeys.map((key) =>
+          deleteReplacedRevision(key, storageService),
+        ),
+      );
     } catch (error) {
       if (finalArtifactsStored) {
-        await Promise.all(
-          storedArtifactKeys.map((key) =>
-            storageService.deleteObject(key).catch(() => undefined),
-          ),
-        );
+        const deleteArtifacts = () =>
+          Promise.all(
+            storedArtifactKeys.map((key) =>
+              storageService.deleteObject(key).catch(() => undefined),
+            ),
+          );
+        if (context.mixedSigning) {
+          // Another method could have completed after the failed transaction
+          // released the lock; never delete that winner's fixed-key files.
+          await withTransaction(async (tx) => {
+            const current = await queryOne<{ status: string }>(
+              tx,
+              `SELECT status FROM envelopes WHERE id = $1 FOR NO KEY UPDATE`,
+              [context.envelope.id],
+            );
+            if (current?.status === "sent") await deleteArtifacts();
+          }, database).catch(() =>
+            console.error(
+              "[signing] Failed to clean up mixed signing artifacts.",
+            ),
+          );
+        } else {
+          await deleteArtifacts();
+        }
       }
 
       throw error;
@@ -3568,10 +3956,13 @@ async function submitSigningOnce(
         signers: completedSigners,
       });
     } catch (error) {
-      console.error(
-        `Failed to send completion emails for envelope ${context.envelope.id}:`,
-        error,
-      );
+      if (context.mixedSigning)
+        console.error("[signing] Mixed completion notification failed.");
+      else
+        console.error(
+          `Failed to send completion emails for envelope ${context.envelope.id}:`,
+          error,
+        );
     }
 
     return signingSubmitResponseSchema.parse({
@@ -3625,7 +4016,9 @@ export async function prepareSignerSubmission(
   const context = await resolveSigningContext(token, { database });
 
   if (
-    (context.envelope.signatureLevel ?? "simple") === "simple" ||
+    (mixedMethodFor(context, parsedInput.mixedSigningMethod) ??
+      context.envelope.signatureLevel ??
+      "simple") === "simple" ||
     isApprover(context.signer)
   ) {
     throw new SigningMutationError(
@@ -4000,10 +4393,13 @@ async function declineSigningOnce(
       database,
     );
   } catch (error) {
-    console.error(
-      `Failed to send decline notification for envelope ${context.envelope.id}:`,
-      error,
-    );
+    if (context.mixedSigning)
+      console.error("[signing] Mixed decline notification failed.");
+    else
+      console.error(
+        `Failed to send decline notification for envelope ${context.envelope.id}:`,
+        error,
+      );
   }
 
   return signingDeclineResponseSchema.parse({
@@ -4017,16 +4413,20 @@ export async function getSigningDocumentForToken(
   token: string,
   {
     database = getDb(),
+    storageService: givenStorageService,
     verifiedMethods = [],
   }: {
     database?: DbPool;
+    storageService?: StorageService;
     verifiedMethods?: readonly SignerCheckMethod[];
   } = {},
 ) {
   const context = await resolveSigningContext(token, { database });
 
   await assertSignerChecksPassed(context, verifiedMethods, database);
-  const storageService = createStorageService();
+  const storageService = givenStorageService ?? createStorageService();
+  if (context.mixedSigning)
+    return getVerifiedMixedSigningBase(context, storageService);
 
   return storageService.getObject(context.envelope.sourcePdfKey);
 }
