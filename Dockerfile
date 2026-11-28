@@ -29,6 +29,9 @@ COPY --chown=1001:1001 --from=build /app/.next ./.next
 COPY --chown=1001:1001 --from=build /app/public ./public
 COPY --chown=1001:1001 --from=build /app/db ./db
 COPY --chown=1001:1001 --from=build /app/next.config.ts ./next.config.ts
+# next.config.ts importa esta constante y el servicio de PDF lee las fuentes del disco en ejecución.
+COPY --chown=1001:1001 --from=build /app/src/assets ./src/assets
+COPY --chown=1001:1001 --from=build /app/src/lib/types/domain.ts ./src/lib/types/domain.ts
 USER nextjs
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
