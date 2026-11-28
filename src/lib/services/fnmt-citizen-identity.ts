@@ -15,13 +15,9 @@ import type { Certificate } from "./pdf-ltv.ts";
 export const FNMT_USUARIOS_SHA256 =
   "601293ca20b09a03295d196256c6953ff9eba811db8e3ce140413c1bffe9a869";
 
-// The FNMT profile documents the URL pattern, not an exhaustive inventory.
-// A valid bundle for the first signer does not prove coverage for an unknown
-// recipient. Do not provide an env override for this missing trust input.
-// See docs/autofirma-mixed.md for what is required to replace this gate.
-export function fnmtCitizenCrlCoverageCertified(): boolean {
-  return false;
-}
+// Official root: https://www.cert.fnmt.es/certs/ACRAIZFNMTRCM.crt
+export const FNMT_ROOT_SHA256 =
+  "ebc5570c29018c4d67b1aa127baf12f703b4611ebc17b7dab5573894179b93fa";
 
 const FNMT_CITIZEN = "1.3.6.1.4.1.5734.3.10.1";
 const QCP_N = "0.4.0.194112.1.0";
@@ -32,7 +28,13 @@ export function readFnmtCitizenIdentity(
   leaf: Certificate,
   policies: Tlv | undefined,
 ): string | null {
-  if (!policies || leaf.x509.publicKey.asymmetricKeyType !== "rsa") return null;
+  const key = leaf.x509.publicKey;
+  if (
+    !policies ||
+    key.asymmetricKeyType !== "rsa" ||
+    key.asymmetricKeyDetails?.modulusLength !== 2048
+  )
+    return null;
   const { der, subjectName } = leaf;
   const sequence = expectTag(
     readTlv(der, policies.contentStart, policies.end),

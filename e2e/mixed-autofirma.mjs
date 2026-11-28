@@ -17,6 +17,8 @@ import {
   replaceDraftEnvelopeSigners,
 } from "../src/lib/envelopes.ts";
 import { createStorageService } from "../src/lib/services/storage.ts";
+import { commitMixedIdentity } from "../src/lib/mixed-identity.ts";
+import { issueSigningLink } from "../src/lib/services/signing-links.ts";
 import { parseCertificate } from "../src/lib/services/pdf-ltv.ts";
 import {
   assembleSignedData,
@@ -339,7 +341,12 @@ try {
   await page.route("**/vendor/autofirma/autoscript.js", (route) =>
     route.fulfill({
       contentType: "application/javascript",
-      body: `window.AutoScript={setPortRange(){},cargarAppAfirma(){},sign(d,a,f,p,ok,err){if(window.testCancel){err();return;}window.testCms(d).then(ok,err);}};`,
+      body: `window.AutoScript={
+        setPortRange(){},cargarAppAfirma(){},
+        setStickySignatory(value){window.testSticky=value;},
+        selectCertificate(p,ok,err){if(!window.testSelect){err();return;}ok(window.testSelect);},
+        sign(d,a,f,p,ok,err){window.testParams=p;if(window.testCancel){err();return;}window.testCms(d).then(ok,err);}
+      };`,
     }),
   );
 
@@ -540,6 +547,124 @@ try {
       `OK policy v${policy.version}: ${choice ? "issued on and completed after switching off" : "v3 hidden and rejected; v2 sent and completed with v3 off"}; mobile refusal without fixation, simulated desktop AutoFirma and mobile simple second turn`,
     );
   }
+
+  // The Windows chooser and one successful handoff response are stand-ins.
+  // The real Next start route rejects the synthetic untrusted leaf; the
+  // separately isolated HTTP/PostgreSQL test covers a valid completion.
+  const v4 = await createDraft(userId, "Mixed browser v4", "v4@example.test");
+  const firstLink = await issueSigningLink({}, { env });
+  const writer = await db.connect();
+  try {
+    await writer.query("BEGIN");
+    await writer.query(
+      "SELECT set_config('signudoc.mixed_signing_writer', '4', true)",
+    );
+    const policy = {
+      version: 4,
+      senderUserId: userId,
+      providerSignerId: v4.firstId,
+      customerSignerId: v4.secondId,
+      providerAccountEmail: owner,
+      providerAccountName: ownerName,
+      providerCertificateSha256: hash(cert.leaf),
+      customerIdentityCommitment: commitMixedIdentity(
+        Buffer.alloc(32, 66),
+        { envelopeId: v4.id, signerId: v4.secondId },
+        "00000000T",
+      ),
+    };
+    await writer.query(
+      "UPDATE envelopes SET status='sent', signature_level='advanced', signature_provider='autofirma', delivery='email', sent_at=$3, mixed_signing_policy=$2 WHERE id=$1",
+      [v4.id, policy, Math.floor(Date.now() / 1000)],
+    );
+    await writer.query(
+      "UPDATE signers SET status='notified', signing_token_hash=$2, signing_token_expires_at=$3 WHERE id=$1",
+      [v4.firstId, firstLink.tokenHash, firstLink.exp],
+    );
+    await writer.query("COMMIT");
+  } finally {
+    await writer.query("ROLLBACK");
+    writer.release();
+  }
+  const simple = /Simple electronic signature/;
+  const first = await openFinish(page, firstLink.url);
+  await first.getByRole("radio", { name: simple }).check();
+  await first.getByRole("button", { name: "Confirm simple signature" }).click();
+  await page.waitForURL(/\/sign\/[^/]+\/done/);
+  const secondLink = await invitation("v4@example.test", "Mixed browser v4");
+  const second = await openFinish(page, secondLink);
+  const choose = second.getByRole("radio", { name: /AutoFirma/ });
+  const click = second.getByRole("button", { name: "Continue with AutoFirma" });
+  const startRequests = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/provider/start")) startRequests.push(request);
+  });
+  await choose.check();
+  await click.click();
+  await expect(second.getByRole("alert")).toContainText(
+    "No certificate was selected",
+  );
+  expect(startRequests.length).toBe(0);
+  await page.evaluate((leaf) => {
+    window.testSelect = leaf;
+  }, cert.leaf.toString("base64"));
+  await click.click();
+  await expect(second.getByRole("alert")).toContainText(
+    "This certificate could not be verified",
+  );
+  expect(startRequests.length).toBe(1);
+  expect(startRequests[0].postDataJSON().autoFirmaSelectedCertificate).toBe(
+    cert.leaf.toString("base64"),
+  );
+  expect(await page.evaluate(() => window.testSticky)).toBe(false);
+  const v4State = async () =>
+    (
+      await db.query(
+        "SELECT mixed_certificate_selected AS locked, (SELECT count(*)::int FROM provider_signing_sessions WHERE signer_id=s.id) AS sessions FROM signers s WHERE id=$1",
+        [v4.secondId],
+      )
+    ).rows[0];
+  expect(await v4State()).toEqual({ locked: false, sessions: 0 });
+
+  const pin = hash(cert.leaf);
+  const challenge = new URLSearchParams({
+    state: "A".repeat(32),
+    digest: Buffer.alloc(32).toString("base64"),
+    pin,
+  });
+  await page.route(
+    "**/provider/start",
+    (route) =>
+      route.fulfill({
+        json: { redirectUrl: `${baseURL}/sign/autofirma?lang=en#${challenge}` },
+      }),
+    { times: 1 },
+  );
+  await click.click();
+  await page.waitForURL(/\/sign\/autofirma/);
+  await page.evaluate(() => {
+    window.testCancel = true;
+  });
+  await page.getByRole("button", { name: "Open AutoFirma" }).click();
+  await expect(
+    page.getByRole("alert").filter({ hasText: "Signing was canceled" }),
+  ).toBeVisible();
+  expect(await page.evaluate(() => window.testParams)).toContain(
+    `filters=thumbprint:SHA-256:${pin}`,
+  );
+  expect(await page.evaluate(() => window.testSticky)).toBe(false);
+  expect(await v4State()).toEqual({ locked: false, sessions: 0 });
+  const retry = await openFinish(page, secondLink, false);
+  await retry.getByRole("radio", { name: simple }).check();
+  await retry.getByRole("button", { name: "Confirm simple signature" }).click();
+  await page.waitForURL(/\/sign\/[^/]+\/done/);
+  expect(
+    (await db.query("SELECT status FROM envelopes WHERE id=$1", [v4.id]))
+      .rows[0].status,
+  ).toBe("completed");
+  console.log(
+    "OK policy v4: browser chooser cancellation and untrusted leaf do not lock; exact filter on handoff; explicit simple completion",
+  );
 } finally {
   await browser?.close();
   await stop();

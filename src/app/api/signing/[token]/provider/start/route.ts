@@ -58,9 +58,14 @@ export async function POST(
   }
 
   const body = (await request.json().catch(() => null)) as unknown;
+  const { autoFirmaSelectedCertificate, ...submission } =
+    body && typeof body === "object" && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : {};
 
   try {
-    const { redirectUrl } = await startProviderSigning(token, body, {
+    const { redirectUrl } = await startProviderSigning(token, submission, {
+      selectedCertificate: autoFirmaSelectedCertificate,
       authenticatedAccountFor: () => mixedSigningAccountForRequest(request),
       browserHeaders: request.headers,
       database: getDb(),

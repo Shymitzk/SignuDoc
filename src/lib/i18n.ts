@@ -336,7 +336,15 @@ export const en = {
   "mixed.certificateUnavailable":
     "AutoFirma requires a linked, supported certificate. Ask the sender to verify its public fingerprint before sending a new envelope.",
   "mixed.fnmtCoverageUnavailable":
-    "AutoFirma is unavailable for this envelope because FNMT revocation coverage cannot be verified. Contact the sender.",
+    "FNMT revocation status could not be checked. Try again later or contact the sender.",
+  "mixed.preselectFailed":
+    "No certificate was selected. Check that AutoFirma is installed or try again.",
+  "mixed.preselectRejected":
+    "This certificate could not be verified for the invited signer. Select your valid FNMT Citizen RSA certificate or contact the sender.",
+  "mixed.confirmPreselection":
+    "AutoFirma will ask you to select your FNMT Citizen certificate before you can sign. Selecting a certificate does not sign the document.",
+  "mixed.preselectionCommitment":
+    "Once your certificate is accepted, this turn cannot switch to a simple signature.",
   "mixed.certificateLocked":
     "You chose AutoFirma. Retry with your linked certificate or contact the sender. The envelope cannot switch this turn to simple signing.",
   "mixed.chooseAvailable": "Select an available signing method explicitly.",
@@ -890,7 +898,15 @@ export const es: Partial<Record<SignerMessageKey, Message>> = {
   "mixed.certificateUnavailable":
     "AutoFirma requiere un certificado vinculado y admitido. Pide al remitente que verifique su huella pública antes de enviar un sobre nuevo.",
   "mixed.fnmtCoverageUnavailable":
-    "AutoFirma no está disponible para este sobre porque no se puede verificar la cobertura de revocación de FNMT. Contacta con el remitente.",
+    "No se pudo comprobar la revocación con FNMT. Reinténtalo más tarde o contacta con el remitente.",
+  "mixed.preselectFailed":
+    "No se seleccionó ningún certificado. Comprueba que AutoFirma esté instalada o vuelve a intentarlo.",
+  "mixed.preselectRejected":
+    "No se pudo verificar este certificado para el firmante invitado. Selecciona tu certificado FNMT Ciudadano RSA vigente o contacta con el remitente.",
+  "mixed.confirmPreselection":
+    "AutoFirma te pedirá seleccionar tu certificado FNMT Ciudadano antes de firmar. Seleccionar el certificado no firma el documento.",
+  "mixed.preselectionCommitment":
+    "Una vez validado el certificado, no podrás cambiar este turno a firma simple.",
   "mixed.certificateLocked":
     "Has elegido AutoFirma. Reintenta con tu certificado vinculado o contacta con el remitente. No puedes cambiar este turno a firma simple.",
   "mixed.chooseAvailable":

@@ -3,6 +3,7 @@ import { createHash, randomUUID, sign, X509Certificate } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
+import { makeSyntheticFnmtPki } from "./services/fnmt-test-support.ts";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -536,6 +537,386 @@ async function trustedMixedFixture(draft: Draft) {
   };
 }
 
+test("v4 HTTP accepts a preselected certificate only with its matching, freshly checked CMS", async (t) => {
+  const draft = await createDraft();
+  const { account, providerEmail } = await trustedMixedFixture(draft);
+  const pki = await makeSyntheticFnmtPki(storageDir);
+  setEnv({
+    ...pki.config,
+    SIGNING_PROVIDER: "autofirma",
+    MIXED_IDENTITY_ISSUANCE: "on",
+    AUTOFIRMA_TEST_CERT_SHA256: fingerprint(pki.first.chain[0]!),
+    MIXED_SIGNING_PROVIDER_USER_ID: account.userId,
+  });
+  const variant = "?synthetic-fnmt-flow";
+  const base = (relative: string) => new URL(relative, import.meta.url).href;
+  const pins = base("./services/fnmt-citizen-identity.ts");
+  const variantModules = new Set([
+    pins,
+    base("./services/mixed-certificate-policy.ts"),
+    base("./signing.ts"),
+    base("./provider-signing.ts"),
+    base("./envelopes.ts"),
+  ]);
+  // Substitute only the public CA fingerprints in an isolated module graph.
+  // All certificate, CRL, CMS, session and PostgreSQL checks are real.
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const target = specifier.startsWith("@/")
+        ? base(`../${specifier.slice(2)}.ts`)
+        : /^next\/[a-z-]+$/.test(specifier)
+          ? `${specifier}.js`
+          : specifier;
+      const result = nextResolve(target, context);
+      return context.parentURL?.endsWith(variant) &&
+        variantModules.has(result.url)
+        ? { ...result, url: result.url + variant }
+        : result;
+    },
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+      if (url !== pins + variant) return loaded;
+      const source = String(loaded.source)
+        .replace(
+          /(FNMT_ROOT_SHA256\s*=\s*)"[a-f0-9]{64}"/,
+          `$1"${fingerprint(pki.root)}"`,
+        )
+        .replace(
+          /(FNMT_USUARIOS_SHA256\s*=\s*)"[a-f0-9]{64}"/,
+          `$1"${fingerprint(pki.issuer)}"`,
+        );
+      assert.ok(
+        source.includes(fingerprint(pki.root)) &&
+          source.includes(fingerprint(pki.issuer)),
+      );
+      return { ...loaded, source };
+    },
+  });
+  const actualFetch = globalThis.fetch;
+  const endpoints: string[] = [];
+  let offline = false;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).startsWith("http://127.0.0.1:"))
+        return actualFetch(url, init);
+      endpoints.push(String(url));
+      const bytes = pki.responses.get(String(url));
+      assert.ok(
+        bytes,
+        "only the fixed FNMT ARL and signed partitions are allowed",
+      );
+      return offline
+        ? new Response(null, { status: 503 })
+        : new Response(new Uint8Array(bytes));
+    },
+  );
+  try {
+    const syntheticEnvelopes = (await import(
+      base("./envelopes.ts") + variant
+    )) as typeof import("./envelopes.ts");
+    const syntheticSigning = (await import(
+      base("./signing.ts") + variant
+    )) as typeof import("./signing.ts");
+    const start = (
+      await import(
+        base("../app/api/signing/[token]/provider/start/route.ts") + variant
+      )
+    )
+      .POST as (typeof import("../app/api/signing/[token]/provider/start/route.ts"))["POST"];
+    const complete = (
+      await import(
+        base("../app/api/signing/provider/autofirma/route.ts") + variant
+      )
+    )
+      .POST as (typeof import("../app/api/signing/provider/autofirma/route.ts"))["POST"];
+    const origin = new URL(process.env.APP_URL!).origin;
+    const server = createServer(async (incoming, outgoing) => {
+      try {
+        const url = new URL(incoming.url!, origin);
+        const buffers: Buffer[] = [];
+        for await (const chunk of incoming) buffers.push(Buffer.from(chunk));
+        const request = new Request(url, {
+          method: "POST",
+          body: Buffer.concat(buffers),
+          headers: incoming.headers as Record<string, string>,
+        });
+        const response = url.pathname.endsWith("/start")
+          ? await start(request, {
+              params: Promise.resolve({ token: url.pathname.split("/")[3]! }),
+            })
+          : await complete(request);
+        outgoing.writeHead(
+          response.status,
+          Object.fromEntries(response.headers),
+        );
+        outgoing.end(Buffer.from(await response.arrayBuffer()));
+      } catch {
+        outgoing.writeHead(500).end();
+      }
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    t.after(
+      () =>
+        new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        ),
+    );
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const post = (url: string, data: unknown) =>
+      fetch(`http://127.0.0.1:${addr.port}${url}`, {
+        method: "POST",
+        body: JSON.stringify(data),
+        headers: {
+          origin,
+          "content-type": "application/json",
+          "user-agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/150.0.0.0",
+        },
+      });
+    const outbox = () =>
+      readdir(path.join(storageDir, "outbox")).catch((): string[] => []);
+    const before = (await outbox()).length;
+    await syntheticEnvelopes.sendDraftEnvelope(
+      draft.userId,
+      draft.envelopeId,
+      {
+        senderEmail: providerEmail,
+        senderName: draft.riley.name,
+        mixedSigning: {
+          ...mixedOptIn(draft),
+          mode: "verified-recipient",
+          customerIdentity: { spanishId: "00000000T", verifiedBySender: true },
+        },
+      },
+      { database },
+    );
+    assert.equal((await outbox()).length, before + 1);
+    assert.deepEqual(
+      endpoints.slice(-2),
+      [...pki.responses.keys()].slice(0, 2),
+    );
+    const firstToken = await linkFor(draft.riley.id, account);
+    const syntheticProvider = (await import(
+      base("./provider-signing.ts") + variant
+    )) as typeof import("./provider-signing.ts");
+    const firstInput = {
+      ...submissionFor(draft.riley),
+      mixedSigningMethod: "certificate",
+    };
+    const options = {
+      database,
+      storageService,
+      authenticatedAccountFor: async () => account,
+    };
+    const firstStart = await syntheticProvider.startProviderSigning(
+      firstToken,
+      firstInput,
+      options,
+    );
+    const firstChallenge = parseAutoFirmaChallenge(
+      new URL(firstStart.redirectUrl).hash,
+    );
+    assert.ok(firstChallenge);
+    assert.equal(firstChallenge.pin, fingerprint(pki.first.chain[0]!));
+    const firstCompletion = {
+      ...options,
+      verifiedMethodsFor: () => [],
+      localCms: syntheticCms(
+        pki.first,
+        Buffer.from(firstChallenge.digest, "base64"),
+      ),
+    };
+    await assert.rejects(
+      syntheticProvider.resumeProviderSigning(
+        firstChallenge.state,
+        new URLSearchParams(),
+        {
+          ...firstCompletion,
+          authenticatedAccountFor: async () => ({
+            ...account,
+            sessionId: randomUUID(),
+          }),
+        },
+      ),
+      /sesión no puede continuar/,
+    );
+    await syntheticProvider.resumeProviderSigning(
+      firstChallenge.state,
+      new URLSearchParams(),
+      firstCompletion,
+    );
+    const afterFirst = (await outbox()).length;
+    assert.equal(afterFirst, before + 2);
+    const previousKey = (await mixedStatus(draft)).revision_key;
+    assert.ok(previousKey);
+    const basePdf = (await storageService.getObject(previousKey)).body;
+    const token = await linkFor(draft.casey.id);
+    const startUrl = `/api/signing/${token}/provider/start`;
+    const input = {
+      ...submissionFor(draft.casey),
+      mixedSigningMethod: "certificate",
+    };
+    const begin = (leaf?: Buffer) =>
+      post(startUrl, {
+        ...input,
+        ...(leaf
+          ? { autoFirmaSelectedCertificate: leaf.toString("base64") }
+          : {}),
+      });
+    const locked = async () =>
+      (
+        await database.query<{ locked: boolean }>(
+          "SELECT mixed_certificate_selected AS locked FROM signers WHERE id=$1",
+          [draft.casey.id],
+        )
+      ).rows[0]?.locked;
+    assert.equal((await begin()).status, 400);
+    assert.equal((await begin(pki.first.chain[0])).status, 422);
+    offline = true;
+    assert.equal((await begin(pki.customer.chain[0])).status, 503);
+    assert.equal(await locked(), false);
+    assert.deepEqual(await sessionStates(draft.envelopeId), ["completed"]);
+    assert.equal((await outbox()).length, afterFirst);
+    offline = false;
+
+    const claim = async () => {
+      const response = await begin(pki.customer.chain[0]);
+      assert.equal(response.status, 200, await response.clone().text());
+      const url = new URL((await response.json()).redirectUrl);
+      assert.equal(url.pathname, "/sign/autofirma");
+      assert.equal(url.searchParams.has("pin"), false);
+      const challenge = parseAutoFirmaChallenge(url.hash);
+      assert.ok(challenge);
+      assert.equal(challenge.pin, fingerprint(pki.customer.chain[0]!));
+      assert.equal(await locked(), true);
+      return challenge;
+    };
+    const finish = (
+      challenge: Awaited<ReturnType<typeof claim>>,
+      signer = pki.customer,
+    ) =>
+      post("/api/signing/provider/autofirma", {
+        state: challenge.state,
+        cms: syntheticCms(
+          signer,
+          Buffer.from(challenge.digest, "base64"),
+        ).toString("base64"),
+      });
+    const expired = await claim();
+    await database.query(
+      "UPDATE provider_signing_sessions SET expires_at=0 WHERE id=$1",
+      [expired.state],
+    );
+    assert.equal((await finish(expired)).status, 409);
+    const wrong = await claim();
+    const callsBeforeWrong = endpoints.length;
+    // Another certificate for the same signed DNI is not this session's pin.
+    assert.equal((await finish(wrong, pki.renewal)).status, 422);
+    assert.equal(endpoints.length, callsBeforeWrong);
+    const unavailable = await claim();
+    offline = true;
+    assert.equal((await finish(unavailable)).status, 422);
+    assert.equal(await locked(), true);
+    await assert.rejects(
+      syntheticSigning.submitSigningForToken(
+        token,
+        { ...input, mixedSigningMethod: "simple" },
+        { database, storageService },
+      ),
+      /cannot switch/,
+    );
+    assert.equal((await outbox()).length, afterFirst);
+    offline = false;
+    const superseded = await claim();
+    const final = await claim();
+    assert.equal((await finish(superseded)).status, 409);
+    const completed = await finish(final);
+    assert.equal(completed.status, 200, await completed.clone().text());
+    assert.equal((await finish(final)).status, 409);
+    assert.deepEqual(endpoints.slice(-2), [
+      "https://www.cert.fnmt.es/crls/ARLFNMTRCM.crl",
+      "https://www.cert.fnmt.es/crlsacusu/CRLU7102.crl",
+    ]);
+    const state = await mixedStatus(draft);
+    assert.equal(state.status, "completed");
+    const pdf = (await storageService.getObject(state.signed_pdf_key!)).body;
+    assert.deepEqual(pdf.subarray(0, basePdf.length), basePdf);
+    verifyMixedPdf(
+      pdf,
+      fingerprint(pki.first.chain[0]!),
+      fingerprint(pki.customer.chain[0]!),
+    );
+    assert.equal((await verifyAuditChain(draft.envelopeId, database)).ok, true);
+    const rows = (
+      await database.query(
+        "SELECT state, secret_data FROM provider_signing_sessions WHERE envelope_id=$1",
+        [draft.envelopeId],
+      )
+    ).rows;
+    assert.equal(rows.length, 6);
+    assert.deepEqual(rows.map((row) => row.state).sort(), [
+      "completed",
+      "completed",
+      "failed",
+      "failed",
+      "failed",
+      "failed",
+    ]);
+    assert.ok(rows.every((row) => row.secret_data === ""));
+    const independent = await mkdtemp(path.join(storageDir, "v4-cms-"));
+    for (const signature of findSignatures(pdf)) {
+      const [, prefixEnd, suffixStart, suffixLength] = signature.byteRange;
+      const content = Buffer.concat([
+        pdf.subarray(0, prefixEnd),
+        pdf.subarray(suffixStart, suffixStart + suffixLength),
+      ]);
+      await writeFile(path.join(independent, "content"), content, {
+        mode: 0o600,
+      });
+      await writeFile(
+        path.join(independent, "signature.der"),
+        signature.contents,
+        { mode: 0o600 },
+      );
+      const verified = await run(
+        pki.config.MIXED_CERTIFICATE_OPENSSL_PATH,
+        [
+          "cms",
+          "-verify",
+          "-binary",
+          "-inform",
+          "DER",
+          "-in",
+          "signature.der",
+          "-content",
+          "content",
+          "-noverify",
+          "-out",
+          "/dev/null",
+        ],
+        { cwd: independent },
+      );
+      assert.match(verified.stderr, /CMS Verification successful/);
+    }
+  } finally {
+    hooks.deregister();
+    setEnv({
+      ...Object.fromEntries(
+        Object.keys(pki.config).map((key) => [key, undefined]),
+      ),
+      SIGNING_PROVIDER: undefined,
+      MIXED_IDENTITY_ISSUANCE: undefined,
+      AUTOFIRMA_TEST_CERT_SHA256: undefined,
+      MIXED_SIGNING_PROVIDER_USER_ID: undefined,
+    });
+  }
+});
+
 function mixedOptIn(draft: Draft, customerCertificateSha256?: string) {
   return {
     providerSignerId: draft.riley.id,
@@ -984,7 +1365,7 @@ test("issued v4 keeps explicit simple choice, DB writer protection and link-only
       ...options,
       authenticatedAccountFor: async () => account,
     }),
-    { statusCode: 503, message: /FNMT revocation coverage/ },
+    { statusCode: 503, message: /FNMT revocation status/ },
   );
   assert.deepEqual(await sessionStates(draft.envelopeId), []);
   const simple = (signer: typeof draft.riley) => ({
@@ -1006,13 +1387,13 @@ test("issued v4 keeps explicit simple choice, DB writer protection and link-only
   const payload = await getSigningPayloadForToken(second, { database });
   assert.equal(payload.state, "ready");
   assert.deepEqual(payload.mixedSignerChoice, {
-    certificateAvailable: false,
-    certificateCoverageUnavailable: true,
+    certificateAvailable: true,
+    certificatePreselection: true,
     certificateSelected: false,
   });
   await assert.rejects(
     startProviderSigning(second, certificate(draft.casey), options),
-    { statusCode: 503, message: /FNMT revocation coverage/ },
+    { statusCode: 400, message: /No certificate was selected/ },
   );
   assert.deepEqual(await sessionStates(draft.envelopeId), []);
   assert.ok(payload.providerSignature?.autoFirma);
@@ -1656,11 +2037,9 @@ async function testMixedApi(choice: boolean, syntheticV4 = false) {
         // Only this isolated module graph substitutes successful preflight.
         // The verifier itself is exercised with signed synthetic CRLs elsewhere.
         const stub =
-          target === "./services/fnmt-citizen-identity.ts"
-            ? "export const fnmtCitizenCrlCoverageCertified = () => true;"
-            : target === "./services/mixed-certificate-policy.ts"
-              ? 'export const readMixedProviderSpanishId = async () => "00000001R";'
-              : null;
+          target === "./services/mixed-certificate-policy.ts"
+            ? 'export const readMixedProviderSpanishId = async () => "00000001R";'
+            : null;
         if (stub)
           return nextResolve(
             `data:text/javascript,${encodeURIComponent(stub)}`,
@@ -1938,7 +2317,7 @@ async function testMixedApi(choice: boolean, syntheticV4 = false) {
     const uncertified = await sendRequest(write, verified, v4Idem);
     assert.equal(uncertified.status, 503);
     const denial = await uncertified.text();
-    assert.match(denial, /FNMT revocation coverage/);
+    assert.match(denial, /certificate profile is not ready/);
     assert.doesNotMatch(denial, /00000000T/);
     const unchangedV4 = await database.query(
       "SELECT status, mixed_signing_policy FROM envelopes WHERE id=$1",

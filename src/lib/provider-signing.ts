@@ -8,6 +8,7 @@ import {
   AUTOFIRMA_SCRIPT_PATH,
   autoFirmaCertificateFingerprint,
   isAutoFirmaDesktop,
+  parseAutoFirmaSelectedCertificate,
 } from "./autofirma.ts";
 import { t } from "./i18n.ts";
 import {
@@ -26,9 +27,13 @@ import {
   assertMixedCertificateConfiguration,
   assertMixedCustomerCertificate,
   verifyMixedRecipientCertificate,
+  assertMixedRecipientPreselection,
+  readMixedProviderSpanishId,
   type VerifiedMixedRecipient,
 } from "./services/mixed-certificate-policy.ts";
-import { fnmtCitizenCrlCoverageCertified } from "./services/fnmt-citizen-identity.ts";
+import { FnmtRevocationUnavailableError } from "./services/fnmt-revocation.ts";
+import { parseCertificate } from "./services/pdf-ltv.ts";
+import { signingSubmissionSchema } from "./schemas/field.ts";
 import { findSignatures, fillSignature } from "./services/pdf-incremental.ts";
 import {
   prepareRevisionZero,
@@ -90,6 +95,7 @@ export const PROVIDER_RETURN_PATH = "/api/signing/provider/return";
 
 type SessionSecret = {
   mixedAccount?: MixedSigningAccountSession;
+  selectedCertificateSha256?: string;
   providerData: ProviderData;
   submission: unknown;
   token: string;
@@ -178,6 +184,7 @@ export async function startProviderSigning(
     env = process.env,
     language = null,
     browserHeaders,
+    selectedCertificate,
     storageService = createStorageService(),
     verifiedMethods = [],
   }: {
@@ -187,6 +194,7 @@ export async function startProviderSigning(
     language?: string | null;
     /** Provided by the web start route; not an identity check. */
     browserHeaders?: Headers;
+    selectedCertificate?: unknown;
     storageService?: StorageService;
     verifiedMethods?: readonly SignerCheckMethod[];
   } = {},
@@ -229,15 +237,6 @@ export async function startProviderSigning(
   }
 
   const locale = context.signer.language ?? (language === "es" ? "es" : "en");
-  if (
-    context.mixedSigning?.policy.version === 4 &&
-    !fnmtCitizenCrlCoverageCertified()
-  ) {
-    throw new SigningMutationError(
-      t(locale, "mixed.fnmtCoverageUnavailable"),
-      503,
-    );
-  }
   if (provider.id === "autofirma" && browserHeaders) {
     if (
       !isAutoFirmaDesktop(
@@ -263,12 +262,55 @@ export async function startProviderSigning(
       throw new SigningMutationError(t(locale, "autofirma.notReady"), 503);
     }
   }
-  if (mixedSigningHasChoice(context.mixedSigning?.policy)) {
+  const mixed = context.mixedSigning;
+  let selectedCertificateSha256: string | undefined;
+  if (mixed?.policy.version === 4 && mixed.role === "customer") {
+    const der = parseAutoFirmaSelectedCertificate(selectedCertificate);
+    if (!der)
+      throw new SigningMutationError(t(locale, "mixed.preselectFailed"), 400);
     try {
-      await assertMixedCertificateConfiguration(
+      const certificate = parseCertificate(der);
+      if (!der.equals(certificate.der)) throw new Error();
+      const commitment = mixed.policy.customerIdentityCommitment;
+      if (!commitment) throw new Error();
+      await assertMixedRecipientPreselection(
+        certificate,
+        {
+          commitment,
+          excludedFingerprint: mixed.policy.providerCertificateSha256,
+          scope: {
+            envelopeId: context.envelope.id,
+            signerId: mixed.policy.customerSignerId,
+          },
+        },
         env,
-        context.mixedSigning?.policy.version === 4,
       );
+      selectedCertificateSha256 = certificate.fingerprint;
+    } catch (error) {
+      if (error instanceof FnmtRevocationUnavailableError) {
+        throw new SigningMutationError(
+          t(locale, "mixed.fnmtCoverageUnavailable"),
+          503,
+        );
+      }
+      throw new SigningMutationError(t(locale, "mixed.preselectRejected"), 422);
+    }
+  } else if (mixed?.policy.version === 4) {
+    try {
+      await readMixedProviderSpanishId(
+        mixed.policy.providerCertificateSha256,
+        env,
+      );
+      selectedCertificateSha256 = mixed.policy.providerCertificateSha256;
+    } catch {
+      throw new SigningMutationError(
+        t(locale, "mixed.fnmtCoverageUnavailable"),
+        503,
+      );
+    }
+  } else if (mixedSigningHasChoice(mixed?.policy)) {
+    try {
+      await assertMixedCertificateConfiguration(env);
     } catch {
       throw new SigningMutationError(t(locale, "autofirma.notReady"), 503);
     }
@@ -408,8 +450,12 @@ export async function startProviderSigning(
         sealSecret(
           {
             providerData: step.data,
-            submission: input,
+            submission:
+              mixed?.policy.version === 4
+                ? signingSubmissionSchema.parse(input)
+                : input,
             token,
+            ...(selectedCertificateSha256 ? { selectedCertificateSha256 } : {}),
             ...(mixedAccount ? { mixedAccount } : {}),
           },
           env,
@@ -463,6 +509,11 @@ export async function startProviderSigning(
   if (mixedSigningHasChoice(context.mixedSigning?.policy)) {
     const url = new URL(step.redirectUrl);
     url.searchParams.set("lang", context.signer.language ?? "en");
+    if (selectedCertificateSha256) {
+      const fragment = new URLSearchParams(url.hash.slice(1));
+      fragment.set("pin", selectedCertificateSha256);
+      url.hash = fragment.toString();
+    }
     return { redirectUrl: url.toString() };
   }
   return { redirectUrl: step.redirectUrl };
@@ -631,9 +682,9 @@ export async function resumeProviderSigning(
     `
       UPDATE provider_signing_sessions
       SET state = 'signing'
-      WHERE id = $1 AND state = 'pending'
+      WHERE id = $1 AND state = 'pending' AND expires_at >= $2
     `,
-    [session.id],
+    [session.id, Math.floor(Date.now() / 1000)],
   );
 
   if (claimed.rowCount !== 1) {
@@ -739,6 +790,14 @@ export async function resumeProviderSigning(
         ? mixed.policy.customerIdentityCommitment
         : undefined;
     let verifiedRecipient: VerifiedMixedRecipient | undefined;
+    if (
+      mixed?.policy.version === 4 &&
+      certificateSha256 !== secret.selectedCertificateSha256
+    ) {
+      throw new SignerSignatureError(
+        "The signature did not use this session's selected certificate.",
+      );
+    }
     if (mixed && identityCommitment) {
       verifiedRecipient = await verifyMixedRecipientCertificate(
         checked.certificate,

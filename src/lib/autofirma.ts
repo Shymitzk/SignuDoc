@@ -49,12 +49,34 @@ export function parseAutoFirmaChallenge(fragment: string) {
   const params = new URLSearchParams(fragment.replace(/^#/, ""));
   const state = params.get("state");
   const digest = params.get("digest");
+  const pin = params.get("pin");
 
   return state &&
     digest &&
     statePattern.test(state) &&
-    digestPattern.test(digest)
-    ? { state, digest }
+    digestPattern.test(digest) &&
+    (pin === null || (pin.length === 64 && sha256Pattern.test(pin)))
+    ? { state, digest, ...(pin === null ? {} : { pin }) }
+    : null;
+}
+
+const MAX_CERTIFICATE_BYTES = 16 * 1024;
+export function parseAutoFirmaSelectedCertificate(
+  input: unknown,
+): Buffer | null {
+  if (
+    typeof input !== "string" ||
+    input.length > Math.ceil(MAX_CERTIFICATE_BYTES / 3) * 4 ||
+    !base64Pattern.test(input)
+  )
+    return null;
+  const encoded = input.replaceAll("-", "+").replaceAll("_", "/");
+  const der = Buffer.from(encoded, "base64");
+  const canonical = der.toString("base64");
+  return der.length > 0 &&
+    der.length <= MAX_CERTIFICATE_BYTES &&
+    (encoded === canonical || encoded === canonical.replace(/=+$/, ""))
+    ? der
     : null;
 }
 

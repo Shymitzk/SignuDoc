@@ -8,6 +8,7 @@ import {
   isAutoFirmaDesktop,
   parseAutoFirmaChallenge,
   parseAutoFirmaCompletion,
+  parseAutoFirmaSelectedCertificate,
 } from "./autofirma.ts";
 
 const state = Buffer.alloc(24, 4).toString("base64url");
@@ -66,6 +67,39 @@ test("the launch URL carries the state and the PDF digest in a same-origin fragm
   assert.equal(url.search, "");
   assert.deepEqual(parseAutoFirmaChallenge(url.hash), { state, digest });
   assert.equal(parseAutoFirmaChallenge("#state=abc&digest=abc"), null);
+});
+
+test("provider handoff accepts an exact SHA-256 pin in the fragment only", () => {
+  const pin = "ab".repeat(32);
+  const challenge = new URLSearchParams({ state, digest, pin });
+  assert.deepEqual(parseAutoFirmaChallenge(`#${challenge}`), {
+    state,
+    digest,
+    pin,
+  });
+  for (const bad of ["", `${pin}\n`, "AB".repeat(32), `${pin}:`]) {
+    challenge.set("pin", bad);
+    assert.equal(parseAutoFirmaChallenge(`#${challenge}`), null);
+  }
+});
+
+test("certificate selection body is bounded and canonical", () => {
+  const bytes = Buffer.from([255, 255]);
+  for (const encoding of ["base64", "base64url"] as const) {
+    assert.deepEqual(
+      parseAutoFirmaSelectedCertificate(bytes.toString(encoding)),
+      bytes,
+    );
+  }
+  for (const bad of [
+    undefined,
+    "Zh==",
+    "Zg=",
+    "Zg==\n",
+    Buffer.alloc(16_385).toString("base64"),
+  ]) {
+    assert.equal(parseAutoFirmaSelectedCertificate(bad), null);
+  }
 });
 
 test("the completion gate accepts usable base64 and rejects malformed or oversized inputs", () => {

@@ -42,7 +42,7 @@ const issuedExt = [
   "authorityKeyIdentifier=keyid:always",
 ];
 const caCrlUrl = "http://127.0.0.1:1/ca.crl";
-const leafCrlUrl = "http://127.0.0.1:1/crl";
+const leafCrlUrl = "http://www.cert.fnmt.es/crlsacusu/CRLU8123.crl";
 const leafExt = [
   "basicConstraints=critical,CA:FALSE",
   // No request may be made to URLs supplied by the certificate, even for a
@@ -451,7 +451,7 @@ test("accepts the leaf from a checked CMS only with a pinned and current trusted
   await assertMixedCustomerCertificate(checked.certificate, expected, env());
 });
 
-test("verified recipient uses signed subject DNI/NIE, a pinned issuer and the right CRL partition", async () => {
+test("verified recipient uses signed DNI/NIE, pinned trust and current signed CRLs", async (t) => {
   const key = Buffer.alloc(32, 77);
   const scope = {
     envelopeId: "synthetic-envelope",
@@ -460,7 +460,6 @@ test("verified recipient uses signed subject DNI/NIE, a pinned issuer and the ri
   const config = {
     ...env(),
     MIXED_IDENTITY_HMAC_KEY: key.toString("hex"),
-    MIXED_IDENTITY_CRLS_PATH: path("identity-good.bundle"),
     MIXED_IDENTITY_PROVIDER_CERT_PATH: path("id-dni.pem"),
   };
   const bind = (id: string) => ({
@@ -481,14 +480,20 @@ test("verified recipient uses signed subject DNI/NIE, a pinned issuer and the ri
       const loaded = nextLoad(url, context);
       if (url !== syntheticFile.href) return loaded;
       const source = readFileSync(productionFile, "utf8");
-      const check = "intermediate?.fingerprint === FNMT_USUARIOS_SHA256";
-      assert.ok(source.includes(check));
+      const rootCheck = "root.fingerprint === FNMT_ROOT_SHA256";
+      const issuerCheck = "intermediate?.fingerprint === FNMT_USUARIOS_SHA256";
+      assert.ok(source.includes(rootCheck) && source.includes(issuerCheck));
       return {
         ...loaded,
-        source: source.replace(
-          check,
-          `intermediate?.fingerprint === "${leaf("intermediate").fingerprint}"`,
-        ),
+        source: source
+          .replace(
+            rootCheck,
+            `root.fingerprint === "${leaf("root").fingerprint}"`,
+          )
+          .replace(
+            issuerCheck,
+            `intermediate?.fingerprint === "${leaf("intermediate").fingerprint}"`,
+          ),
       };
     },
   });
@@ -503,6 +508,32 @@ test("verified recipient uses signed subject DNI/NIE, a pinned issuer and the ri
   await assert.rejects(
     verifyMixedRecipientCertificate(leaf("id-dni"), bind("00000000T"), config),
   );
+  let arl = "scoped-ca.crl";
+  let partition = "scoped_leaf.crl";
+  const mockFetch = t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: RequestInfo | URL, init?: RequestInit) => {
+      assert.equal(init?.redirect, "error");
+      assert.equal(init?.cache, "no-store");
+      const file =
+        url === "https://www.cert.fnmt.es/crls/ARLFNMTRCM.crl"
+          ? arl
+          : url === "https://www.cert.fnmt.es/crlsacusu/CRLU8123.crl"
+            ? partition
+            : undefined;
+      assert.ok(file, "only two fixed FNMT HTTPS requests are allowed");
+      return new Response(
+        new Uint8Array(Buffer.from(read(file).split("-----")[2]!, "base64")),
+      );
+    },
+  );
+  await synthetic.assertMixedRecipientPreselection(
+    leaf("id-dni"),
+    bind("00000000T"),
+    config,
+  );
+  assert.equal(mockFetch.mock.callCount(), 2);
   for (const [name, id] of [
     ["id-dni", "00000000T"],
     ["id-nie", "X0000000T"],
@@ -563,6 +594,7 @@ test("verified recipient uses signed subject DNI/NIE, a pinned issuer and the ri
   await assert.rejects(
     synthetic.readMixedProviderSpanishId(leaf("id-nie").fingerprint, config),
   );
+  const beforeWrongSubject = mockFetch.mock.callCount();
   for (const name of [
     "id-nie",
     "id-cn-only",
@@ -578,6 +610,7 @@ test("verified recipient uses signed subject DNI/NIE, a pinned issuer and the ri
       ),
     );
   }
+  assert.equal(mockFetch.mock.callCount(), beforeWrongSubject);
   await assert.rejects(
     synthetic.verifyMixedRecipientCertificate(
       leaf("id-other"),
@@ -599,20 +632,37 @@ test("verified recipient uses signed subject DNI/NIE, a pinned issuer and the ri
       config,
     ),
   );
-  for (const bundle of [
-    "wrong_uri.bundle",
-    "current.bundle",
-    "identity-duplicate.bundle",
-    "scoped-intermediate-revoked.bundle",
+  for (const file of [
+    "wrong_uri.crl",
+    "wrong_kind.crl",
+    "current.crl",
+    "only_reasons.crl",
+    "indirect.crl",
+    "stale.crl",
+    "future.crl",
+    "delta.crl",
+    "forged.crl",
   ]) {
+    partition = file;
     await assert.rejects(
       synthetic.verifyMixedRecipientCertificate(
         leaf("id-dni"),
         bind("00000000T"),
-        { ...config, MIXED_IDENTITY_CRLS_PATH: path(bundle) },
+        config,
       ),
     );
   }
+  partition = "scoped_leaf.crl";
+  arl = "scoped-intermediate-revoked.crl";
+  const beforeRevokedIssuer = mockFetch.mock.callCount();
+  await assert.rejects(
+    synthetic.verifyMixedRecipientCertificate(
+      leaf("id-dni"),
+      bind("00000000T"),
+      config,
+    ),
+  );
+  assert.equal(mockFetch.mock.callCount(), beforeRevokedIssuer + 1);
 });
 
 test("the same holder name cannot substitute for the pinned DER", async () => {

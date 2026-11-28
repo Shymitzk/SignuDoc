@@ -1,6 +1,6 @@
 /** Reads a request body, giving up as soon as it is larger than the limit. */
 export async function readLimitedBody(
-  request: Request,
+  request: Pick<Request, "body">,
   maxBytes: number,
 ): Promise<Uint8Array | null> {
   if (!request.body) {

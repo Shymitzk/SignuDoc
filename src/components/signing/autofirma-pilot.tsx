@@ -5,7 +5,6 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
-  AUTOFIRMA_PORTS,
   AUTOFIRMA_SCRIPT_PATH,
   parseAutoFirmaChallenge,
 } from "@/lib/autofirma";
@@ -17,18 +16,7 @@ import {
   useAutoFirmaDesktop,
 } from "./use-autofirma-desktop";
 
-type AutoScript = {
-  cargarAppAfirma(): void;
-  setPortRange(min: number, max: number): void;
-  sign(
-    digest: string,
-    algorithm: string,
-    format: string,
-    parameters: string,
-    success: (cms: string) => void,
-    failure: () => void,
-  ): void;
-};
+import { getAutoScript, initAutoScript } from "./autofirma-client";
 
 export function AutoFirmaPilot({ locale }: { locale: "en" | "es" }) {
   const messageFor = (es: string, en: string) => (locale === "es" ? es : en);
@@ -75,8 +63,7 @@ export function AutoFirmaPilot({ locale }: { locale: "en" | "es" }) {
 
   function sign() {
     const challenge = parseAutoFirmaChallenge(window.location.hash);
-    const autoScript = (window as Window & { AutoScript?: AutoScript })
-      .AutoScript;
+    const autoScript = getAutoScript();
 
     if (!challenge || !autoScript) {
       setMessage(retry);
@@ -92,13 +79,15 @@ export function AutoFirmaPilot({ locale }: { locale: "en" | "es" }) {
     setMessage(null);
 
     try {
-      autoScript.setPortRange(AUTOFIRMA_PORTS[0], AUTOFIRMA_PORTS[4]);
-      autoScript.cargarAppAfirma();
+      initAutoScript(autoScript, Boolean(challenge.pin));
       autoScript.sign(
         challenge.digest,
         "SHA256withRSA",
         "CAdES",
-        "mode=explicit\nprecalculatedHashAlgorithm=SHA-256",
+        "mode=explicit\nprecalculatedHashAlgorithm=SHA-256" +
+          (challenge.pin
+            ? `\nfilters=thumbprint:SHA-256:${challenge.pin}`
+            : ""),
         (cms) => void complete(challenge.state, cms),
         () => {
           setMessage(

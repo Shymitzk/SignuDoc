@@ -2855,6 +2855,7 @@ export async function finalizeEnvelope(
     seal,
     signedRevision,
     privateDiagnostics = false,
+    skipSignerLtv = false,
     incrementalSeal,
     storageService = createStorageService(),
   }: SealOption & {
@@ -2865,6 +2866,7 @@ export async function finalizeEnvelope(
     signedRevision?: Uint8Array;
     incrementalSeal?: (revision: Uint8Array) => Promise<Uint8Array>;
     privateDiagnostics?: boolean;
+    skipSignerLtv?: boolean;
     storageService?: StorageService;
   } = {},
 ): Promise<FinalizedEnvelopeArtifacts> {
@@ -2876,7 +2878,9 @@ export async function finalizeEnvelope(
   const signedPdfBytes = signedRevision
     ? incrementalSeal
       ? await incrementalSeal(signedRevision)
-      : await finishSignerSignedPdf(signedRevision, { privateDiagnostics })
+      : skipSignerLtv
+        ? signedRevision
+        : await finishSignerSignedPdf(signedRevision, { privateDiagnostics })
     : await renderFinalizedEnvelopePdf(
         {
           auditEvents: input.auditEvents,

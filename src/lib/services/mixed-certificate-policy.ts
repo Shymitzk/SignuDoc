@@ -11,9 +11,16 @@ import {
   type IdentityScope,
 } from "../mixed-identity.ts";
 import {
+  FNMT_ROOT_SHA256,
   FNMT_USUARIOS_SHA256,
   readFnmtCitizenIdentity,
 } from "./fnmt-citizen-identity.ts";
+import {
+  fetchFnmtCrl,
+  fnmtCitizenPartition,
+  FnmtRevocationUnavailableError,
+  withFnmtValidation,
+} from "./fnmt-revocation.ts";
 import { readEnv, type EnvSource } from "../utils/env.ts";
 import {
   children,
@@ -122,7 +129,9 @@ function assertCertificateUse(certificate: Certificate, ca: boolean) {
 }
 
 function readCurrentCrl(der: Buffer, now: number) {
-  const [tbs] = children(der, readTlv(der));
+  const outer = expectTag(readTlv(der), TAG.sequence, "a CRL");
+  requireValid(outer.end === der.length);
+  const [tbs] = children(der, outer);
   const fields = children(der, tbs!);
   const offset = fields[0]?.tag === TAG.integer ? 1 : 0;
   const thisUpdate = readTime(der, fields[offset + 2]!).getTime();
@@ -144,14 +153,19 @@ function readCurrentCrl(der: Buffer, now: number) {
 function assertCrlScope(
   { der, idp }: ReturnType<typeof readCurrentCrl>,
   target: Certificate,
+  signedHttpCdp?: string,
 ) {
-  if (!idp) return;
+  if (!idp) {
+    requireValid(!signedHttpCdp);
+    return;
+  }
   const point = expectTag(
     readTlv(der, idp.contentStart, idp.end),
     TAG.sequence,
     "an issuing distribution point",
   );
   requireValid(point.end === idp.end);
+  let foundPartition = false;
   let previous = -1;
   for (const field of children(der, point)) {
     const number = field.tag & 0x1f;
@@ -161,12 +175,19 @@ function assertCrlScope(
       const [name, ...extra] = children(der, field);
       requireValid(name?.tag === contextTag(0) && extra.length === 0);
       const uris = children(der, name);
-      requireValid(
-        uris.every((uri) => uri.tag === contextTag(6, false)) &&
-          uris.some((uri) =>
-            target.crlUrls.includes(contentBytes(der, uri).toString("latin1")),
-          ),
+      requireValid(uris.every((uri) => uri.tag === contextTag(6, false)));
+      const names = uris.map((uri) =>
+        contentBytes(der, uri).toString("latin1"),
       );
+      if (signedHttpCdp) {
+        requireValid(
+          names.filter((name) => /^https?:/i.test(name)).length === 1,
+        );
+        requireValid(names.includes(signedHttpCdp));
+        foundPartition = true;
+      } else {
+        requireValid(names.some((name) => target.crlUrls.includes(name)));
+      }
     } else {
       // Only the applicable certificate kind is allowed. Never accept a CRL
       // limited by reasons, indirect CRLs, or attribute certificate CRLs.
@@ -176,15 +197,37 @@ function assertCrlScope(
       );
     }
   }
+  requireValid(!signedHttpCdp || foundPartition);
 }
 
-function hasCrlDistributionPoint({
-  der,
-  idp,
-}: ReturnType<typeof readCurrentCrl>) {
-  if (!idp) return false;
-  const point = readTlv(der, idp.contentStart, idp.end);
-  return children(der, point).some((field) => field.tag === contextTag(0));
+function fnmtLeafCdp(der: Buffer, distribution: Tlv | undefined) {
+  requireValid(distribution);
+  const points = expectTag(
+    readTlv(der, distribution.contentStart, distribution.end),
+    TAG.sequence,
+    "FNMT distribution points",
+  );
+  requireValid(points.end === distribution.end);
+  const names = children(der, points).flatMap((point) => {
+    const [field, ...otherFields] = children(
+      der,
+      expectTag(point, TAG.sequence, "a distribution point"),
+    );
+    requireValid(field?.tag === contextTag(0) && !otherFields.length);
+    const [fullName, ...otherNames] = children(der, field);
+    requireValid(fullName?.tag === contextTag(0) && !otherNames.length);
+    const uris = children(der, fullName);
+    requireValid(
+      uris.length && uris.every((uri) => uri.tag === contextTag(6, false)),
+    );
+    return uris.map((uri) => contentBytes(der, uri).toString("latin1"));
+  });
+  const http = names.filter((name) => !name.startsWith("ldap://"));
+  requireValid(http.length === 1);
+  const cdp = http[0]!;
+  const partition = fnmtCitizenPartition(cdp);
+  requireValid(partition !== undefined);
+  return { cdp, partition };
 }
 
 function issuedBy(target: Certificate, issuer: Certificate): boolean {
@@ -265,18 +308,15 @@ async function loadMixedCertificateConfiguration(
     env,
     "MIXED_CERTIFICATE_INTERMEDIATES_PATH",
   );
-  const crlsPath = localPath(
-    readEnv(
-      env,
-      identity ? "MIXED_IDENTITY_CRLS_PATH" : "MIXED_CERTIFICATE_CRLS_PATH",
-    ),
-  );
+  const crlsPath = identity
+    ? null
+    : localPath(readEnv(env, "MIXED_CERTIFICATE_CRLS_PATH"));
   const [roots, intermediates, crls] = await Promise.all([
     readPemBundle(rootsPath, "CERTIFICATE"),
     intermediatesPath
       ? readPemBundle(localPath(intermediatesPath), "CERTIFICATE")
       : [],
-    readPemBundle(crlsPath, "X509 CRL"),
+    crlsPath ? readPemBundle(crlsPath, "X509 CRL") : [],
     access(executable, constants.X_OK),
   ]);
   requireValid(roots.length === 1 && intermediates.length <= 1);
@@ -294,36 +334,29 @@ async function loadMixedCertificateConfiguration(
     );
   }
   if (identity)
-    requireValid(intermediate?.fingerprint === FNMT_USUARIOS_SHA256);
+    requireValid(
+      root.fingerprint === FNMT_ROOT_SHA256 &&
+        intermediate?.fingerprint === FNMT_USUARIOS_SHA256,
+    );
   const now = Date.now();
   const lists = crls.map((der) => readCurrentCrl(der, now));
   const issuers = intermediate ? [root, intermediate] : [root];
-  requireValid(
-    identity
-      ? lists.every((list) =>
-          issuers.some((issuer) => list.issuer.equals(issuer.subjectName)),
-        )
-      : lists.length === issuers.length,
-  );
-  for (const issuer of issuers) {
-    requireValid(
-      identity
-        ? lists.some((list) => list.issuer.equals(issuer.subjectName))
-        : lists.filter((list) => list.issuer.equals(issuer.subjectName))
-            .length === 1,
-    );
+  if (!identity) {
+    requireValid(lists.length === issuers.length);
+    for (const issuer of issuers) {
+      requireValid(
+        lists.filter((list) => list.issuer.equals(issuer.subjectName))
+          .length === 1,
+      );
+    }
   }
   return { executable, root, intermediate, lists, now };
 }
 
 /** Checks operator-supplied prerequisites before the certificate choice is fixed.
  * Leaf identity, chain and revocation are still verified on return. */
-export async function assertMixedCertificateConfiguration(
-  env: EnvSource,
-  identity = false,
-) {
-  if (identity) requireValid(mixedIdentityKey(env));
-  await loadMixedCertificateConfiguration(env, identity);
+export async function assertMixedCertificateConfiguration(env: EnvSource) {
+  await loadMixedCertificateConfiguration(env);
 }
 
 /**
@@ -359,6 +392,16 @@ const verifiedRecipients = new WeakMap<
     fingerprint: string;
   }
 >();
+
+// Public certificate selection is not proof of possession and never creates
+// the proof consumed by submitSigningForToken.
+export async function assertMixedRecipientPreselection(
+  certificate: Certificate,
+  expected: RecipientBinding,
+  env: EnvSource = process.env,
+): Promise<void> {
+  await validateMixedCertificate(certificate, expected, env);
+}
 
 export async function verifyMixedRecipientCertificate(
   certificate: Certificate,
@@ -444,97 +487,128 @@ async function validateMixedCertificate(
     }
     assertCertificateUse(leaf, false);
 
-    const { executable, root, intermediate, lists, now } =
-      await loadMixedCertificateConfiguration(env, identityProfile);
-    if (intermediate) requireValid(!issuedBy(leaf, root));
-    requireValid(issuedBy(leaf, intermediate ?? root));
-    const targets = intermediate
-      ? [
-          { target: intermediate, issuer: root },
-          { target: leaf, issuer: intermediate },
-        ]
-      : [{ target: leaf, issuer: root }];
-    // Give OpenSSL exactly the material just checked, even if the operator
-    // replaces the source bundle concurrently. The customer's leaf uses stdin.
-    const dir = await mkdtemp(join(tmpdir(), "signudoc-mixed-cert-"));
-    try {
-      const auth = join(dir, "roots.pem");
-      const chain = join(dir, "intermediates.pem");
-      const revocation = join(dir, "crl.pem");
-      await writeFile(auth, toPem("CERTIFICATE", root.der), { mode: 0o600 });
-      if (intermediate)
-        await writeFile(chain, toPem("CERTIFICATE", intermediate.der), {
-          mode: 0o600,
-        });
-      // Each invocation checks revocation and validates the chain to the root,
-      // but -crl_check checks only the supplied target, never the trust anchor.
-      // OpenSSL also enforces the signed CRL issuer, scope and distribution point.
-      for (const { target, issuer } of targets) {
-        const matches = lists.filter((list) => {
-          if (!list.issuer.equals(issuer.subjectName)) return false;
-          if (!identityProfile) return true;
-          // The FNMT leaf CRLs are partitioned. An unscoped list cannot be
-          // selected for a leaf; root ARLs retain their existing semantics.
-          if (target === leaf && (!list.idp || !hasCrlDistributionPoint(list)))
-            return false;
-          try {
-            assertCrlScope(list, target);
-            return true;
-          } catch {
-            return false;
-          }
-        });
-        requireValid(matches.length === 1);
-        const list = matches[0]!;
-        assertCrlScope(list, target);
-        await writeFile(revocation, toPem("X509 CRL", list.der), {
-          mode: 0o600,
-        });
-        await verifyWithOpenSsl(
-          executable,
-          [
-            "verify",
-            "-no-CAfile",
-            "-no-CApath",
-            "-no-CAstore",
-            "-trusted",
-            auth,
-            ...(issuer === intermediate
-              ? ["-untrusted", chain, "-verify_depth", "1"]
-              : ["-verify_depth", "0"]),
-            "-CRLfile",
-            revocation,
-            "-crl_check",
-            "-x509_strict",
-            "-check_ss_sig",
-            "-auth_level",
-            "2",
-            "-attime",
-            String(Math.floor(now / 1000)),
-          ],
-          toPem("CERTIFICATE", target.der),
+    const verify = async () => {
+      const { executable, root, intermediate, lists, now } =
+        await loadMixedCertificateConfiguration(env, identityProfile);
+      if (intermediate) requireValid(!issuedBy(leaf, root));
+      requireValid(issuedBy(leaf, intermediate ?? root));
+      let id: string | null = null;
+      let distribution: Tlv | undefined;
+      if (identityProfile) {
+        const [tbs] = children(leaf.der, readTlv(leaf.der));
+        const ext = extensions(
+          leaf.der,
+          children(leaf.der, tbs!).find((field) => field.tag === contextTag(3)),
         );
+        id = readFnmtCitizenIdentity(leaf, ext.get("2.5.29.32"));
+        requireValid(id);
+        if ("commitment" in expected) {
+          const key = mixedIdentityKey(env);
+          requireValid(
+            key &&
+              matchesMixedIdentity(
+                key,
+                expected.scope,
+                id,
+                expected.commitment,
+              ),
+          );
+        }
+        distribution = ext.get("2.5.29.31");
       }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-    if (!identityProfile) return null;
-    const [tbs] = children(leaf.der, readTlv(leaf.der));
-    const policies = extensions(
-      leaf.der,
-      children(leaf.der, tbs!).find((field) => field.tag === contextTag(3)),
-    );
-    const id = readFnmtCitizenIdentity(leaf, policies.get("2.5.29.32"));
-    requireValid(id);
-    if ("commitment" in expected) {
-      const key = mixedIdentityKey(env);
-      requireValid(
-        key &&
-          matchesMixedIdentity(key, expected.scope, id, expected.commitment),
-      );
-    }
-    return id;
-  } catch {
+      const targets = intermediate
+        ? [
+            { target: intermediate, issuer: root },
+            { target: leaf, issuer: intermediate },
+          ]
+        : [{ target: leaf, issuer: root }];
+      // Give OpenSSL exactly the material just checked, even if the operator
+      // replaces the source bundle concurrently. The customer's leaf uses stdin.
+      const dir = await mkdtemp(join(tmpdir(), "signudoc-mixed-cert-"));
+      try {
+        const auth = join(dir, "roots.pem");
+        const chain = join(dir, "intermediates.pem");
+        const revocation = join(dir, "crl.pem");
+        await writeFile(auth, toPem("CERTIFICATE", root.der), { mode: 0o600 });
+        if (intermediate)
+          await writeFile(chain, toPem("CERTIFICATE", intermediate.der), {
+            mode: 0o600,
+          });
+        const verifyTarget = (
+          target: Certificate,
+          issuer: Certificate,
+          crl: boolean,
+          at: number,
+        ) =>
+          verifyWithOpenSsl(
+            executable,
+            [
+              "verify",
+              "-no-CAfile",
+              "-no-CApath",
+              "-no-CAstore",
+              "-trusted",
+              auth,
+              ...(issuer === intermediate
+                ? ["-untrusted", chain, "-verify_depth", "1"]
+                : ["-verify_depth", "0"]),
+              ...(crl ? ["-CRLfile", revocation, "-crl_check"] : []),
+              "-x509_strict",
+              "-check_ss_sig",
+              "-auth_level",
+              "2",
+              "-attime",
+              String(Math.floor(at / 1000)),
+            ],
+            toPem("CERTIFICATE", target.der),
+          );
+        if (identityProfile) {
+          requireValid(intermediate);
+          // Strict path/validity checks before trusting the signed CDP for egress.
+          await verifyTarget(leaf, intermediate, false, now);
+          const { cdp, partition } = fnmtLeafCdp(leaf.der, distribution);
+          const arl = await fetchFnmtCrl();
+          // Check intermediate revocation before requesting the leaf partition.
+          const rootList = readCurrentCrl(arl, Date.now());
+          requireValid(rootList.issuer.equals(root.subjectName));
+          assertCrlScope(rootList, intermediate);
+          await writeFile(revocation, toPem("X509 CRL", arl), { mode: 0o600 });
+          await verifyTarget(intermediate, root, true, Date.now());
+          const leafList = await fetchFnmtCrl(partition);
+          const current = Date.now();
+          readCurrentCrl(arl, current);
+          const applicable = readCurrentCrl(leafList, current);
+          requireValid(applicable.issuer.equals(intermediate.subjectName));
+          assertCrlScope(applicable, leaf, cdp);
+          await writeFile(revocation, toPem("X509 CRL", leafList), {
+            mode: 0o600,
+          });
+          await verifyTarget(leaf, intermediate, true, current);
+          return id;
+        }
+        // Each invocation checks revocation and validates the chain to the root,
+        // but -crl_check checks only the supplied target, never the trust anchor.
+        // OpenSSL also enforces the signed CRL issuer, scope and distribution point.
+        for (const { target, issuer } of targets) {
+          const matches = lists.filter((list) =>
+            list.issuer.equals(issuer.subjectName),
+          );
+          requireValid(matches.length === 1);
+          const list = matches[0]!;
+          assertCrlScope(list, target);
+          await writeFile(revocation, toPem("X509 CRL", list.der), {
+            mode: 0o600,
+          });
+          await verifyTarget(target, issuer, true, now);
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+      return null;
+    };
+    return await (identityProfile ? withFnmtValidation(verify) : verify());
+  } catch (error) {
+    if (error instanceof FnmtRevocationUnavailableError) throw error;
     throw new MixedCertificatePolicyError();
   }
 }

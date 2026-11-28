@@ -83,7 +83,9 @@ function buildContentSecurityPolicy(frameAncestors: string, pathname: string) {
         // The field editor reads the just-uploaded PDF back from a blob: URL.
         "blob:",
         resolveBlobUploadSource(),
-        ...(pathname === AUTOFIRMA_PATH
+        // The public signer starts the v4 desktop chooser before the handoff.
+        ...(pathname === AUTOFIRMA_PATH ||
+        /^\/sign\/[A-Za-z0-9_-]{43}$/.test(pathname)
           ? AUTOFIRMA_PORTS.map((port) => "wss://127.0.0.1:" + String(port))
           : []),
         preview && "https://vercel.live wss://ws-us3.pusher.com",

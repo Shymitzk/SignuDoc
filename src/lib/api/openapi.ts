@@ -320,7 +320,7 @@ export function buildOpenApiDocument(
               type: "string",
               enum: ["each-signer-chooses", "verified-recipient"],
               description:
-                "Opt in to explicit signing-time choice for both parties. v3 (each-signer-chooses) requires MIXED_SIGNING_V3_ISSUANCE=on; v4 (verified-recipient) is unavailable pending certified FNMT revocation coverage. Once a signer starts AutoFirma, that turn cannot switch to simple signing.",
+                "Opt in to explicit signing-time choice for both parties. v3 (each-signer-chooses) requires MIXED_SIGNING_V3_ISSUANCE=on; v4 (verified-recipient) requires MIXED_IDENTITY_ISSUANCE=on, prior independent DNI/NIE verification and successful FNMT certificate validation before locking the certificate choice. Once a certificate choice is locked, that turn cannot switch to simple signing.",
             },
             providerSignerId: {
               type: "string",

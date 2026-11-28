@@ -2,6 +2,7 @@
 
 import { DownloadIcon } from "lucide-react";
 import Image from "next/image";
+import Script from "next/script";
 import {
   type PointerEvent as ReactPointerEvent,
   useEffect,
@@ -57,6 +58,9 @@ import {
   canUseAutoFirmaHere,
   useAutoFirmaDesktop,
 } from "./use-autofirma-desktop";
+
+import { AUTOFIRMA_SCRIPT_PATH } from "@/lib/autofirma";
+import { selectAutoFirmaCertificate } from "./autofirma-client";
 
 const typedSignatureFont =
   '"Snell Roundhand", "Brush Script MT", "Segoe Script", cursive';
@@ -548,6 +552,9 @@ export function SigningLiveShell({
     mixedChoice?.certificateAvailable === true &&
     Boolean(record.providerSignature);
   const certificateAvailable = certificateLinked && compatibleDesktop === true;
+  const certificatePreselection =
+    record.mixedSignerChoice?.certificatePreselection === true;
+  const [autoFirmaScriptReady, setAutoFirmaScriptReady] = useState(false);
   const [mixedMethod, setMixedMethod] = useState<
     "certificate" | "simple" | null
   >(null);
@@ -563,7 +570,9 @@ export function SigningLiveShell({
       (mixedMethod === "certificate" && !certificateAvailable)),
   );
   const autoFirmaBlocked =
-    providerSignature?.autoFirma === true && compatibleDesktop !== true;
+    providerSignature?.autoFirma === true &&
+    (compatibleDesktop !== true ||
+      (certificatePreselection && !autoFirmaScriptReady));
   const showAutoFirmaDeviceHelp =
     compatibleDesktop === false &&
     (certificateLinked || (!mixedChoice && providerSignature?.autoFirma));
@@ -862,6 +871,17 @@ export function SigningLiveShell({
     setIsSubmitting(true);
     setSubmitError(null);
 
+    let selectedCertificate: string | undefined;
+    if (certificatePreselection && mixedMethod === "certificate") {
+      try {
+        selectedCertificate = await selectAutoFirmaCertificate();
+        if (!selectedCertificate) throw new Error();
+      } catch {
+        setSubmitError(t(locale, "mixed.preselectFailed"));
+        setIsSubmitting(false);
+        return;
+      }
+    }
     try {
       const response = await fetch(
         isApprover && record.approveUrl
@@ -876,6 +896,9 @@ export function SigningLiveShell({
               : {
                   ...buildSigningSubmissionPayload(record, enteredValues),
                   ...(mixedChoice ? { mixedSigningMethod: mixedMethod } : {}),
+                  ...(selectedCertificate
+                    ? { autoFirmaSelectedCertificate: selectedCertificate }
+                    : {}),
                   ...(part11
                     ? {
                         reauthentication: {
@@ -1517,6 +1540,14 @@ export function SigningLiveShell({
             setSubmitError(null);
           }}
         >
+          {certificatePreselection && certificateAvailable ? (
+            <Script
+              src={AUTOFIRMA_SCRIPT_PATH}
+              strategy="afterInteractive"
+              onReady={() => setAutoFirmaScriptReady(true)}
+              onError={() => setSubmitError(t(locale, "autofirma.notReady"))}
+            />
+          ) : null}
           {mixedChoice ? (
             <fieldset
               className="grid min-w-0 gap-2 text-sm"
@@ -1556,8 +1587,8 @@ export function SigningLiveShell({
                 <p className="text-(--secondary)">
                   {t(
                     locale,
-                    record.mixedSignerChoice?.certificateCoverageUnavailable
-                      ? "mixed.fnmtCoverageUnavailable"
+                    certificatePreselection
+                      ? "autofirma.notReady"
                       : "mixed.certificateUnavailable",
                   )}
                 </p>
@@ -1579,13 +1610,15 @@ export function SigningLiveShell({
                 {t(
                   locale,
                   mixedMethod === "certificate"
-                    ? "mixed.confirmCertificate"
+                    ? certificatePreselection
+                      ? "mixed.confirmPreselection"
+                      : "mixed.confirmCertificate"
                     : "finishDialog.plainConfirm",
                 )}
                 {mixedMethod === "certificate" &&
                 record.mixedSignerChoice &&
                 !certificateLocked
-                  ? ` ${t(locale, "mixed.certificateCommitment")}`
+                  ? ` ${t(locale, certificatePreselection ? "mixed.preselectionCommitment" : "mixed.certificateCommitment")}`
                   : null}
               </p>
             ) : null
