@@ -394,7 +394,7 @@ export type ReviewEnvelopeData = {
    * The install's signing provider, when the sender may choose signatures
    * in the signers' own names. Null without one, or in Part 11 mode.
    */
-  signingProvider: { name: string } | null;
+  signingProvider: { name: string; advancedOnly?: boolean } | null;
   copyRecipients: readonly CopyRecipientRecord[];
   disabledReason: string | null;
   envelopeId: string;
@@ -2670,7 +2670,15 @@ export async function getReviewEnvelopeDataForUser(
     // Approvers approve on SignuDoc's own page, so a signing provider is
     // not offered alongside them (see sendDraftEnvelope).
     signingProvider:
-      provider && !part11Mode && !hasApprovers ? { name: provider.name } : null,
+      provider &&
+      !part11Mode &&
+      !hasApprovers &&
+      (provider.id !== "autofirma" || signers.length === 1)
+        ? {
+            name: provider.name,
+            ...(provider.id === "autofirma" ? { advancedOnly: true } : {}),
+          }
+        : null,
     copyRecipients,
     disabledReason,
     envelopeId,
@@ -2931,6 +2939,16 @@ export async function sendDraftEnvelope(
     if (!signingProvider) {
       throw new EnvelopeMutationError(
         "This install has no signing provider for advanced or qualified signatures.",
+        400,
+      );
+    }
+
+    if (
+      signingProvider.id === "autofirma" &&
+      (signatureLevel !== "advanced" || signers.length !== 1)
+    ) {
+      throw new EnvelopeMutationError(
+        "The AutoFirma pilot requires one signer and an advanced signature.",
         400,
       );
     }

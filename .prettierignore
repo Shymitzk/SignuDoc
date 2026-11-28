@@ -1,4 +1,5 @@
 .next
 node_modules
 public/pdfjs
+public/vendor/autofirma
 tsconfig.tsbuildinfo

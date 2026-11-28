@@ -497,22 +497,28 @@ export function ReviewShell({
                     }
                     value={signatureLevel}
                   >
-                    {(["simple", "advanced", "qualified"] as const).map(
-                      (level) => (
+                    {(["simple", "advanced", "qualified"] as const)
+                      .filter(
+                        (level) =>
+                          level !== "qualified" ||
+                          !record.signingProvider?.advancedOnly,
+                      )
+                      .map((level) => (
                         <option key={level} value={level}>
                           {describeSignatureLevel(
                             level,
                             record.signingProvider!.name,
                           )}
                         </option>
-                      ),
-                    )}
+                      ))}
                   </select>
                 </label>
                 <p className="mt-3 text-sm leading-6 text-(--secondary)">
                   {signatureLevel === "simple"
                     ? "Signers sign here, and the finished PDF is sealed by this install."
-                    : `Each signer proves who they are at ${record.signingProvider.name} and signs with a certificate in their own name. ${signatureLevel === "qualified" ? "A qualified signature needs a qualified certificate, which not every signer has. " : ""}Which type a document needs is a legal question; this is not legal advice.`}
+                    : record.signingProvider.advancedOnly
+                      ? "El firmante utiliza el certificado autorizado en AutoFirma en su propio ordenador."
+                      : `Each signer proves who they are at ${record.signingProvider.name} and signs with a certificate in their own name. ${signatureLevel === "qualified" ? "A qualified signature needs a qualified certificate, which not every signer has. " : ""}Which type a document needs is a legal question; this is not legal advice.`}
                 </p>
                 {providerLevelBlocked ? (
                   <p className="notice notice-danger mt-3" role="alert">

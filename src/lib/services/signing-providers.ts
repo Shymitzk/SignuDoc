@@ -1,5 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 
+import {
+  autoFirmaCertificateFingerprint,
+  autoFirmaPageUrl,
+} from "../autofirma.ts";
 import { readEnv, type EnvSource } from "../utils/env.ts";
 import { parseCertificate } from "./pdf-ltv.ts";
 import {
@@ -19,7 +23,7 @@ import {
 //
 // SignuDoc prepares the signer's revision of the PDF and its hash; the
 // provider identifies the signer, has them approve, and signs the hash.
-// Two kinds are supported, configured by environment variables:
+// The providers are configured by environment variables:
 //
 // - eID Easy (EIDEASY_CLIENT_ID, EIDEASY_SECRET): one redirect. eID Easy
 //   offers the signer the methods of their country (Smart-ID, Mobile-ID,
@@ -29,10 +33,11 @@ import {
 //   the provider twice, once to choose their certificate and once to
 //   authorize the signature of this hash. SignuDoc builds the CMS.
 //
-// Both are outside Vercel, and the organization pays the provider. Nothing
-// here is used unless one is configured.
+// - AutoFirma: a local Windows pilot anchored to one approved certificate.
+// Remote providers are optional paid services. The pilot signs on the
+// signer's own computer.
 
-export type SigningProviderId = "csc" | "eideasy";
+export type SigningProviderId = "autofirma" | "csc" | "eideasy";
 
 export class SigningProviderError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
@@ -64,6 +69,7 @@ export type ProviderStartInput = {
 export type ProviderResumeInput = {
   contentDigest: Buffer;
   data: ProviderData;
+  localCms?: Buffer;
   /** The query the signer came back with. */
   query: URLSearchParams;
   returnUrl: string;
@@ -524,6 +530,39 @@ export function createCscProvider({
   };
 }
 
+// --- AutoFirma pilot -------------------------------------------------------
+
+function createAutoFirmaProvider(): SigningProvider {
+  return {
+    id: "autofirma",
+    name: "AutoFirma (piloto)",
+    async start({ contentDigest, level, returnUrl, state }) {
+      if (level !== "advanced") {
+        throw new SigningProviderError(
+          "AutoFirma is available for the advanced signature pilot only.",
+        );
+      }
+
+      return {
+        data: {},
+        kind: "redirect",
+        redirectUrl: autoFirmaPageUrl(
+          returnUrl,
+          state,
+          contentDigest.toString("base64"),
+        ),
+      };
+    },
+    async resume({ localCms }) {
+      if (!localCms?.length) {
+        throw new SigningProviderError("AutoFirma did not return a signature.");
+      }
+
+      return { cms: localCms, kind: "signed", method: "autofirma" };
+    },
+  };
+}
+
 // --- Configuration ---------------------------------------------------------
 
 function configuredProviders(env: EnvSource): SigningProvider[] {
@@ -556,12 +595,16 @@ function configuredProviders(env: EnvSource): SigningProvider[] {
     );
   }
 
+  if (autoFirmaCertificateFingerprint(env)) {
+    providers.push(createAutoFirmaProvider());
+  }
+
   return providers;
 }
 
 /**
  * The provider new envelopes use, or null when none is configured. With
- * both configured, SIGNING_PROVIDER picks one; eID Easy otherwise.
+ * multiple configured, SIGNING_PROVIDER picks one; eID Easy otherwise.
  */
 export function configuredSigningProvider(
   env: EnvSource = process.env,

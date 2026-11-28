@@ -22,6 +22,7 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "public/pdfjs/**",
+    "public/vendor/autofirma/**",
   ]),
 ]);
 

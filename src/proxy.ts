@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
+import { AUTOFIRMA_PATH, AUTOFIRMA_PORTS } from "@/lib/autofirma";
 import { frameAncestorsFor } from "@/lib/embed-origin";
 import { supportsDirectUploads } from "@/lib/services/storage/driver";
 
@@ -49,7 +50,7 @@ function resolveBlobUploadSource() {
   return `${apiUrl.replace(/\/+$/, "")}/`;
 }
 
-function buildContentSecurityPolicy(frameAncestors: string) {
+function buildContentSecurityPolicy(frameAncestors: string, pathname: string) {
   const preview = isVercelPreview();
   const botProtection = process.env.NEXT_PUBLIC_BOTID === "1";
   const directives: Array<[name: string, sources: Array<string | false>]> = [
@@ -82,6 +83,9 @@ function buildContentSecurityPolicy(frameAncestors: string) {
         // The field editor reads the just-uploaded PDF back from a blob: URL.
         "blob:",
         resolveBlobUploadSource(),
+        ...(pathname === AUTOFIRMA_PATH
+          ? AUTOFIRMA_PORTS.map((port) => "wss://127.0.0.1:" + String(port))
+          : []),
         preview && "https://vercel.live wss://ws-us3.pusher.com",
       ],
     ],
@@ -131,7 +135,7 @@ function applySecurityHeaders(
 
   response.headers.set(
     "Content-Security-Policy",
-    buildContentSecurityPolicy(frameAncestors),
+    buildContentSecurityPolicy(frameAncestors, pathname),
   );
   response.headers.set("Permissions-Policy", DEFAULT_PERMISSIONS_POLICY);
   response.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");

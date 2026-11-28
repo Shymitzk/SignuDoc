@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 
+import { autoFirmaCertificateFingerprint } from "./autofirma.ts";
 import { getDb, queryOne, type DbPool } from "./db/connection.ts";
 import { findSignatures, fillSignature } from "./services/pdf-incremental.ts";
 import {
@@ -356,12 +357,14 @@ export async function resumeProviderSigning(
   {
     database = getDb(),
     env = process.env,
+    localCms,
     requestMeta = {},
     storageService = createStorageService(),
     verifiedMethodsFor,
   }: {
     database?: DbPool;
     env?: EnvSource;
+    localCms?: Buffer;
     requestMeta?: SigningRequestMeta;
     storageService?: StorageService;
     /** The signer checks this browser has passed for the signing link. */
@@ -390,7 +393,11 @@ export async function resumeProviderSigning(
     `,
     [sessionId],
   );
-  const secret = session ? openSecret(session.secretData, env) : null;
+  // The local POST and remote redirects must not claim each other's sessions.
+  const secret =
+    session && (session.provider === "autofirma") === Boolean(localCms)
+      ? openSecret(session.secretData, env)
+      : null;
 
   if (!session || !secret) {
     throw new ProviderSigningError(
@@ -454,6 +461,7 @@ export async function resumeProviderSigning(
     step = await provider.resume({
       contentDigest,
       data: secret.providerData,
+      localCms,
       query,
       returnUrl: returnUrlFor(env),
       state: session.id,
@@ -489,6 +497,16 @@ export async function resumeProviderSigning(
     const checked = checkSignerSignature(step.cms, contentDigest, {
       level: session.level,
     });
+
+    if (
+      provider.id === "autofirma" &&
+      sha256Hex(checked.certificate.der) !==
+        autoFirmaCertificateFingerprint(env)
+    ) {
+      throw new SignerSignatureError(
+        "The signature was not made with the certificate approved for the AutoFirma pilot.",
+      );
+    }
 
     // The signature has to be the invited signer's own: a signing link
     // passed to someone else does not let them sign in their name.

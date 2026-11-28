@@ -24,6 +24,9 @@ next-env.d.ts
 test-results/
 playwright-report/
 
+# Local AutoScript client obtained from Cliente @firma
+/public/vendor/autofirma/autoscript.js
+
 # Claude Code
 .claude/
 
