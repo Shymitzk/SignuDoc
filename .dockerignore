@@ -1,0 +1,15 @@
+node_modules
+.next
+.git
+.gitignore
+.data
+coverage
+test-results
+playwright-report
+public/vendor
+*.log
+.env
+.env.*
+!.env.example
+README.md
+docs
