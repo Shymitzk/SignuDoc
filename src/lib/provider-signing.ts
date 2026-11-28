@@ -209,6 +209,21 @@ export async function startProviderSigning(
     );
   }
 
+  // Keep the explicit certificate decision even if AutoFirma fails, its
+  // session expires, or retention later removes the session. The simple path
+  // checks this decision under the same envelope lock before committing.
+  if (context.mixedSigning?.policy.version === 3) {
+    await withTransaction(async (tx) => {
+      await lockMixedSigningBase(tx, token, context, storageService);
+      await assertMixedFirstSignerAccount(context, mixedAccount, tx, env, true);
+      await allowMixedSigningWrites(tx, 3);
+      await tx.query(
+        `UPDATE signers SET mixed_certificate_selected = true WHERE id = $1`,
+        [context.signer.id],
+      );
+    }, database);
+  }
+
   const returnUrl = returnUrlFor(env);
   let base: Uint8Array;
 
@@ -369,7 +384,10 @@ export async function startProviderSigning(
             env,
             true,
           );
-          await allowMixedSigningWrites(tx);
+          await allowMixedSigningWrites(
+            tx,
+            context.mixedSigning!.policy.version,
+          );
           return saveSession(tx);
         }, database)
       : await saveSession(database);
@@ -384,6 +402,11 @@ export async function startProviderSigning(
     await storageService.deleteObject(row.revisionKey).catch(() => undefined);
   }
 
+  if (context.mixedSigning?.policy.version === 3) {
+    const url = new URL(step.redirectUrl);
+    url.searchParams.set("lang", context.signer.language ?? "en");
+    return { redirectUrl: url.toString() };
+  }
   return { redirectUrl: step.redirectUrl };
 }
 

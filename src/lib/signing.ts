@@ -12,11 +12,15 @@ import {
   type MixedSigningMethod,
   type MixedSigningPolicy,
 } from "./mixed-signing.ts";
-import { prepareSimpleSignerRevision } from "./services/pdf-revision.ts";
+import {
+  prepareRevisionZero,
+  prepareSimpleSignerRevision,
+} from "./services/pdf-revision.ts";
 import { sha256Hex } from "./services/pdf-seal.ts";
 
 import { buildBranding, type Branding } from "./branding.ts";
 import { removeUnclaimedEnvelopeCertificates } from "./certificate-cleanup.ts";
+import { deletePendingFile, queueFileDeletions } from "./retention.ts";
 import {
   type DbExecutor,
   type DbPool,
@@ -109,6 +113,7 @@ import {
   buildEnvelopeCertificateKey,
   buildEnvelopeSignedPdfKey,
   buildSignatureImageKey,
+  buildSignerRevisionKey,
 } from "./services/storage-keys.ts";
 import {
   createStorageService,
@@ -196,6 +201,7 @@ type SigningEnvelopeRow = {
 };
 
 type SigningSignerRow = {
+  mixedCertificateSelected?: boolean;
   language: SignerLocale | null;
   createdAt: number;
   declineReason: string | null;
@@ -257,6 +263,7 @@ type SenderRow = {
 };
 
 type ResolvedSigningContext = {
+  mixedCertificateSelected: boolean;
   envelope: ReturnType<typeof envelopeRecordSchema.parse>;
   mixedSigning: {
     policy: MixedSigningPolicy;
@@ -302,6 +309,7 @@ export type ProviderSignatureCompletion = {
 };
 
 type SubmitSigningOptions = {
+  authenticatedAccountFor?: () => Promise<MixedSigningAccountSession | null>;
   database?: DbPool;
   mixedAccount?: MixedSigningAccountSession | null;
   env?: EnvSource;
@@ -797,7 +805,8 @@ async function getSignerRowBySigningTokenHash(
         declined_at AS "declinedAt",
         decline_reason AS "declineReason",
         created_at AS "createdAt",
-        updated_at AS "updatedAt"
+        updated_at AS "updatedAt",
+        mixed_certificate_selected AS "mixedCertificateSelected"
       FROM signers
       WHERE signing_token_hash = $1
       LIMIT 1
@@ -2302,6 +2311,7 @@ async function resolveSigningContext(
   return {
     envelope: mapEnvelopeRow(envelopeRow),
     mixedSigning,
+    mixedCertificateSelected: Boolean(signerRow.mixedCertificateSelected),
     fields: (await listFieldRows(envelopeRow.id, database)).map(mapFieldRow),
     pages: (await listPageRows(envelopeRow.id, database)).map(mapPageRow),
     sender,
@@ -2331,6 +2341,10 @@ export async function getSigningPayloadForToken(
   const storageService = createStorageService();
   const disclosure = await readSignerDisclosure(context, database);
   const locale = getSignerLocale(context);
+  const configuredMixedAccount =
+    context.mixedSigning?.role === "provider"
+      ? configuredMixedProvider()
+      : null;
 
   await recordViewedEventOnce(context, requestMeta, database);
 
@@ -2428,15 +2442,30 @@ export async function getSigningPayloadForToken(
             ),
           }
         : null,
-    ...(context.mixedSigning?.role === "customer"
+    ...(context.mixedSigning?.policy.version === 3
       ? {
-          mixedCustomerChoice: {
-            certificateAvailable: Boolean(
-              context.mixedSigning.policy.customerCertificateSha256,
-            ),
+          mixedSignerChoice: {
+            certificateSelected: context.mixedCertificateSelected,
+            certificateAvailable:
+              Boolean(
+                context.mixedSigning.role === "provider"
+                  ? configuredMixedAccount?.pin ===
+                      context.mixedSigning.policy.providerCertificateSha256 &&
+                      configuredMixedAccount.userId ===
+                        context.mixedSigning.policy.senderUserId
+                  : context.mixedSigning.policy.customerCertificateSha256,
+              ) && Boolean(signingProviderById("autofirma")),
           },
         }
-      : {}),
+      : context.mixedSigning?.role === "customer"
+        ? {
+            mixedCustomerChoice: {
+              certificateAvailable: Boolean(
+                context.mixedSigning.policy.customerCertificateSha256,
+              ),
+            },
+          }
+        : {}),
     providerSignature:
       (context.envelope.signatureLevel === "advanced" ||
         context.envelope.signatureLevel === "qualified") &&
@@ -2672,7 +2701,9 @@ export async function assertMixedFirstSignerAccount(
   const configured = configuredMixedProvider(env);
   const refused = () =>
     new SigningMutationError(
-      "Inicia sesión con la cuenta autorizada antes de firmar con AutoFirma.",
+      policy.version === 3
+        ? t(getSignerLocale(context), "mixed.accountRequired")
+        : "Inicia sesión con la cuenta autorizada antes de firmar con AutoFirma.",
       403,
     );
   if (
@@ -2709,6 +2740,26 @@ function mixedMethodFor(
   context: SigningContext,
   requested: MixedSigningMethod | undefined,
 ): MixedSigningMethod | null {
+  if (context.mixedSigning?.policy.version === 3) {
+    if (
+      !requested ||
+      (requested === "certificate" &&
+        context.mixedSigning.role === "customer" &&
+        !context.mixedSigning.policy.customerCertificateSha256)
+    ) {
+      throw new SigningMutationError(
+        t(getSignerLocale(context), "mixed.chooseAvailable"),
+        409,
+      );
+    }
+    if (requested === "simple" && context.mixedCertificateSelected) {
+      throw new SigningMutationError(
+        t(getSignerLocale(context), "mixed.certificateLocked"),
+        409,
+      );
+    }
+    return requested;
+  }
   if (context.mixedSigning?.role === "provider") {
     if (requested !== undefined && requested !== "certificate") {
       throw new SigningMutationError(
@@ -2766,6 +2817,7 @@ export async function lockMixedSigningBase(
   token: string,
   context: SigningContext,
   storage: StorageService,
+  method?: MixedSigningMethod,
 ) {
   await lockSentEnvelope(context.envelope.id, tx);
   const current = await resolveSigningContext(token, { database: tx });
@@ -2787,6 +2839,16 @@ export async function lockMixedSigningBase(
     signerId: current.signer.id,
     tokenHash: hashOpaqueToken(token),
   });
+  if (
+    method === "simple" &&
+    current.mixedSigning?.policy.version === 3 &&
+    current.mixedCertificateSelected
+  ) {
+    throw new SigningMutationError(
+      t(getSignerLocale(current), "mixed.certificateLocked"),
+      409,
+    );
+  }
   return getVerifiedMixedSigningBase(current, storage);
 }
 
@@ -3124,7 +3186,8 @@ async function submitSigningOnce(
   {
     database = getDb(),
     emailService: givenEmailService,
-    mixedAccount = null,
+    authenticatedAccountFor,
+    mixedAccount: providerAccount = null,
     env = process.env,
     providerSignature,
     requestMeta = {},
@@ -3142,6 +3205,12 @@ async function submitSigningOnce(
     : signingSubmissionSchema.parse(input);
   const context = await resolveSigningContext(token, { database });
   const mixedMethod = mixedMethodFor(context, parsedInput.mixedSigningMethod);
+  const mixedAccount =
+    providerAccount ??
+    (context.mixedSigning?.policy.version === 3 &&
+    context.mixedSigning.role === "provider"
+      ? ((await authenticatedAccountFor?.()) ?? null)
+      : null);
   // Signed inside another app: no email to the next signer, and the
   // evidence says where.
   const embedded = context.signer.id
@@ -3199,6 +3268,10 @@ async function submitSigningOnce(
       t(getSignerLocale(context), "error.providerRequired"),
       409,
     );
+  }
+
+  if (context.mixedSigning?.policy.version === 3 && mixedMethod === "simple") {
+    await assertMixedFirstSignerAccount(context, mixedAccount, database, env);
   }
 
   if (context.mixedSigning && providerSignature) {
@@ -3270,6 +3343,7 @@ async function submitSigningOnce(
   const presentedTokenHash = hashOpaqueToken(token);
 
   let signingStatePersisted = false;
+  let simpleFirstRevisionKey: string | undefined;
 
   try {
     // Whether this is the last signature, as far as can be told before the
@@ -3336,6 +3410,10 @@ async function submitSigningOnce(
     });
 
     if (!isLastSignature) {
+      const sealFirst =
+        context.mixedSigning?.policy.version === 3 && mixedMethod === "simple"
+          ? await loadIncrementalInstallSealer()
+          : null;
       // The deadline the next signer is given. The sender can move it while
       // this signer submits, and moving it only reaches the signer whose
       // turn it is then. So it is read here, where this update holds the
@@ -3365,7 +3443,13 @@ async function submitSigningOnce(
 
         nextSignerDeadline = lockedEnvelope.expiresAt;
         if (context.mixedSigning) {
-          await lockMixedSigningBase(tx, token, context, storageService);
+          const base = await lockMixedSigningBase(
+            tx,
+            token,
+            context,
+            storageService,
+            mixedMethod ?? undefined,
+          );
           await assertMixedFirstSignerAccount(
             context,
             mixedAccount,
@@ -3373,7 +3457,50 @@ async function submitSigningOnce(
             env,
             true,
           );
-          await allowMixedSigningWrites(tx);
+          await allowMixedSigningWrites(
+            tx,
+            context.mixedSigning.policy.version,
+          );
+          if (sealFirst) {
+            const revision = await sealFirst(
+              await prepareSimpleSignerRevision(
+                await prepareRevisionZero(base.body),
+                {
+                  fields: applyFieldUpdatesToRecords(
+                    currentSignerFields,
+                    fieldUpdates,
+                    submittedAt,
+                  ),
+                  images: new Map(
+                    drawnSignatureUploads.map(({ imageKey, body }) => [
+                      imageKey,
+                      body,
+                    ]),
+                  ),
+                  pages: context.pages,
+                },
+              ),
+            );
+            simpleFirstRevisionKey = buildSignerRevisionKey({
+              envelopeId: context.envelope.id,
+              userId: context.envelope.userId,
+              sourcePdfKey: context.envelope.sourcePdfKey,
+              sessionId: randomUUID(),
+            });
+            await storageService.putObject({
+              body: revision,
+              contentType: "application/pdf",
+              key: simpleFirstRevisionKey,
+            });
+            await tx.query(
+              `UPDATE envelopes SET revision_key = $1, revision_sha256 = $2 WHERE id = $3`,
+              [
+                simpleFirstRevisionKey,
+                sha256Hex(revision),
+                context.envelope.id,
+              ],
+            );
+          }
         }
 
         if (providerSignature) {
@@ -3684,12 +3811,16 @@ async function submitSigningOnce(
 
         let signedRevision = providerSignature?.revision.bytes;
         if (context.mixedSigning) {
-          await allowMixedSigningWrites(tx);
+          await allowMixedSigningWrites(
+            tx,
+            context.mixedSigning.policy.version,
+          );
           const base = await lockMixedSigningBase(
             tx,
             token,
             context,
             storageService,
+            mixedMethod ?? undefined,
           );
           if (mixedMethod === "simple") {
             const superseded = await tx.query<{ revisionKey: string }>(
@@ -3771,6 +3902,19 @@ async function submitSigningOnce(
             routedAt,
             currentSignerId,
           );
+          // A v3 first revision may have no provider session for the
+          // retention sweep to find once the second revision replaces it.
+          if (
+            replacedRevisionKey &&
+            context.mixedSigning?.policy.version === 3
+          ) {
+            await queueFileDeletions(
+              context.envelope.id,
+              [replacedRevisionKey],
+              routedAt,
+              tx,
+            );
+          }
         }
 
         for (const update of fieldUpdates.values()) {
@@ -3904,7 +4048,11 @@ async function submitSigningOnce(
         return artifacts;
       }, database);
       signingStatePersisted = true;
-      await deleteReplacedRevision(replacedRevisionKey, storageService);
+      if (replacedRevisionKey && context.mixedSigning?.policy.version === 3) {
+        await deletePendingFile(replacedRevisionKey, database, storageService);
+      } else {
+        await deleteReplacedRevision(replacedRevisionKey, storageService);
+      }
       await Promise.all(
         supersededSessionKeys.map((key) =>
           deleteReplacedRevision(key, storageService),
@@ -3972,6 +4120,17 @@ async function submitSigningOnce(
     });
   } catch (error) {
     if (!signingStatePersisted) {
+      if (simpleFirstRevisionKey) {
+        // If the commit result was lost, do not remove a revision the second signer can use.
+        const key = simpleFirstRevisionKey;
+        const adopted = await queryOne(
+          database,
+          `SELECT id FROM envelopes WHERE revision_key = $1`,
+          [key],
+        ).then(Boolean, () => true);
+        if (adopted) throw error;
+        await storageService.deleteObject(key).catch(() => undefined);
+      }
       await Promise.all(
         drawnSignatureUploads.map((upload) =>
           storageService.deleteObject(upload.imageKey).catch(() => undefined),

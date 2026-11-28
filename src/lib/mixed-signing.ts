@@ -9,14 +9,18 @@ const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 // Better Auth may issue opaque alphanumeric IDs instead of UUIDs.
 const accountId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 
-export const mixedSigningOptInSchema = z.strictObject({
+const mixedPartiesSchema = z.strictObject({
   providerSignerId: z.string().uuid(),
   customerSignerId: z.string().uuid(),
   customerCertificateSha256: fingerprint.optional(),
 });
 
-const mixedSigningPolicySchema = mixedSigningOptInSchema.extend({
-  version: z.literal(2),
+export const mixedSigningOptInSchema = mixedPartiesSchema.extend({
+  mode: z.literal("each-signer-chooses").optional(),
+});
+
+const mixedSigningPolicySchema = mixedPartiesSchema.extend({
+  version: z.union([z.literal(2), z.literal(3)]),
   senderUserId: accountId,
   providerAccountEmail: z.email(),
   providerAccountName: z.string().min(1),
@@ -66,9 +70,10 @@ export function matchesMixedProviderIdentity(
   return Boolean(a.name && a.email === b.email && a.name === b.name);
 }
 
-export async function allowMixedSigningWrites(tx: DbExecutor) {
+export async function allowMixedSigningWrites(tx: DbExecutor, version: 2 | 3) {
   await tx.query(
-    `SELECT set_config('signudoc.mixed_signing_writer', '2', true)`,
+    `SELECT set_config('signudoc.mixed_signing_writer', $1, true)`,
+    [String(version)],
   );
 }
 

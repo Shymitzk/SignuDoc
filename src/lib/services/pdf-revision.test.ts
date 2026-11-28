@@ -42,6 +42,7 @@ import {
   resetValidationCache,
 } from "./pdf-ltv.ts";
 import {
+  assertUnsignedMixedSource,
   prepareRevisionZero,
   prepareSignerRevision,
   prepareSimpleSignerRevision,
@@ -64,6 +65,33 @@ import {
 const run = promisify(execFile);
 const localFetch = createValidationFetch({ allowPrivateAddresses: true });
 const now = Math.floor(Date.now() / 1000);
+
+test("mixed choice refuses signed or certified source PDFs instead of rewriting them", async () => {
+  const doc = await PDFDocument.create();
+  doc.addPage();
+  await assertUnsignedMixedSource(await doc.save());
+  const base = await doc.save({ useObjectStreams: false });
+  const revision = await prepareSignerRevision(base, {
+    fields: [],
+    images: new Map(),
+    pages: [],
+    signature: {
+      name: "Synthetic signer",
+      fieldName: "Synthetic",
+      reason: "Testing",
+      signingTime: new Date("2026-01-01T00:00:00Z"),
+    },
+  });
+  await assert.rejects(
+    assertUnsignedMixedSource(revision.bytes),
+    /already signed or certified/,
+  );
+  doc.catalog.set(PDFName.of("Perms"), doc.context.obj({}));
+  await assert.rejects(
+    assertUnsignedMixedSource(await doc.save()),
+    /already signed or certified/,
+  );
+});
 
 async function makeSource(): Promise<Uint8Array> {
   const pdf = await PDFDocument.create();

@@ -924,6 +924,250 @@ for (const method of ["simple", "certificate"] as const) {
   });
 }
 
+for (const firstMethod of ["simple", "certificate"] as const) {
+  for (const secondMethod of ["simple", "certificate"] as const) {
+    test(`each signer chooses: ${firstMethod} then ${secondMethod} preserves both revisions`, async () => {
+      const draft = await createDraft();
+      const { provider, customer, account, env, providerEmail } =
+        await trustedMixedFixture(draft);
+      const firstPin = fingerprint(provider.chain[0]!);
+      const secondPin = fingerprint(customer.chain[0]!);
+      setEnv(env);
+      const bound = firstMethod !== "simple" || secondMethod !== "simple";
+      const inbox = async () => {
+        const dir = path.join(storageDir, "outbox");
+        const entries = await readdir(dir).catch(() => []);
+        const emails = await Promise.all(
+          entries
+            .filter((name) => name.endsWith(".json"))
+            .map(
+              async (name) =>
+                JSON.parse(await readFile(path.join(dir, name), "utf8")) as {
+                  template: string;
+                  to: string[];
+                },
+            ),
+        );
+        return emails
+          .filter((entry) => entry.template === "signing_invitation")
+          .flatMap((entry) => entry.to);
+      };
+      const options = { database, storageService };
+      const before = await inbox();
+      const invitations = async () => {
+        const after = await inbox();
+        for (const prior of before) after.splice(after.indexOf(prior), 1);
+        return after.sort();
+      };
+      const opts = {
+        ...mixedOptIn(draft, bound ? secondPin : undefined),
+        mode: "each-signer-chooses" as const,
+      };
+      await assert.rejects(
+        sendMixed(draft, { mixedSigning: opts, signatureLevel: "advanced" }),
+        EnvelopeMutationError,
+      );
+      await sendMixed(draft, { mixedSigning: opts });
+      const issued = await mixedStatus(draft);
+      assert.equal(issued.mixed_signing_policy?.version, 3);
+      assert.deepEqual(await invitations(), [providerEmail]);
+      await assert.rejects(
+        database.query(`SET LOCAL signudoc.mixed_signing_writer = '2';
+        UPDATE signers SET status='signed' WHERE id='${draft.riley.id}'`),
+        /Incompatible mixed signing writer/,
+      );
+      const first = await linkFor(draft.riley.id, account);
+      const firstPayload = await getSigningPayloadForToken(first, { database });
+      assert.equal(firstPayload.state, "ready");
+      assert.deepEqual(firstPayload.mixedSignerChoice, {
+        certificateAvailable: true,
+        certificateSelected: false,
+      });
+      const firstFields = submissionFor(draft.riley);
+      const firstInput = { ...firstFields, mixedSigningMethod: firstMethod };
+      await assert.rejects(
+        submitSigningForToken(first, firstFields, {
+          ...options,
+          mixedAccount: account,
+        }),
+        SigningMutationError,
+      );
+      await assert.rejects(
+        startProviderSigning(first, firstFields, options),
+        SigningMutationError,
+      );
+      if (firstMethod === "simple") {
+        await assert.rejects(
+          submitSigningForToken(first, firstInput, options),
+          /authorized account/,
+        );
+        await assert.rejects(
+          startProviderSigning(first, firstInput, options),
+          SigningMutationError,
+        );
+        if (secondMethod === "simple") {
+          const unusableStorage: StorageService = {
+            ...storageService,
+            async putObject(input) {
+              if (input.contentType === "application/pdf")
+                throw new Error("Synthetic first revision write failure");
+              return storageService.putObject(input);
+            },
+          };
+          await assert.rejects(
+            submitSigningForToken(first, firstInput, {
+              ...options,
+              mixedAccount: account,
+              storageService: unusableStorage,
+            }),
+            /Synthetic first revision write failure/,
+          );
+          assert.equal((await mixedStatus(draft)).revision_key, null);
+          assert.deepEqual(await invitations(), [providerEmail]);
+        }
+        await submitSigningForToken(first, firstInput, {
+          ...options,
+          mixedAccount: account,
+        });
+      } else {
+        const wrongCertificate = await localFirma(
+          first,
+          firstInput,
+          customer,
+          account,
+        );
+        await assert.rejects(wrongCertificate(), ProviderSigningError);
+        assert.deepEqual(await invitations(), [providerEmail]);
+        await assert.rejects(
+          submitSigningForToken(
+            first,
+            { ...firstFields, mixedSigningMethod: "simple" },
+            { ...options, mixedAccount: account },
+          ),
+          /cannot switch/,
+        );
+        await (
+          await localFirma(first, firstInput, provider, account)
+        )();
+      }
+      assert.deepEqual(
+        await invitations(),
+        [providerEmail, "casey@example.test"].sort(),
+      );
+      const halfway = await mixedStatus(draft);
+      assert.equal(halfway.status, "sent");
+      assert.equal(halfway.signed_pdf_key, null);
+      assert.ok(halfway.revision_key);
+      const firstRevision = (
+        await storageService.getObject(halfway.revision_key)
+      ).body;
+      const second = await linkFor(draft.casey.id);
+      const secondPayload = await getSigningPayloadForToken(second, {
+        database,
+      });
+      assert.equal(secondPayload.state, "ready");
+      assert.deepEqual(secondPayload.mixedSignerChoice, {
+        certificateAvailable: bound,
+        certificateSelected: false,
+      });
+      assert.deepEqual(
+        (await getSigningDocumentForToken(second, options)).body,
+        firstRevision,
+      );
+      const secondFields = submissionFor(draft.casey);
+      const secondInput = { ...secondFields, mixedSigningMethod: secondMethod };
+      await assert.rejects(
+        submitSigningForToken(second, secondFields, options),
+        SigningMutationError,
+      );
+      if (!bound) {
+        assert.equal(secondPayload.providerSignature, null);
+        await assert.rejects(
+          startProviderSigning(
+            second,
+            { ...secondFields, mixedSigningMethod: "certificate" },
+            options,
+          ),
+          SigningMutationError,
+        );
+      }
+      if (secondMethod === "simple") {
+        await submitSigningForToken(second, secondInput, options);
+      } else {
+        const wrongCertificate = await localFirma(
+          second,
+          secondInput,
+          provider,
+        );
+        await assert.rejects(wrongCertificate(), ProviderSigningError);
+        const locked = await getSigningPayloadForToken(second, { database });
+        assert.equal(locked.state, "ready");
+        assert.equal(locked.mixedSignerChoice?.certificateSelected, true);
+        await assert.rejects(
+          submitSigningForToken(
+            second,
+            { ...secondFields, mixedSigningMethod: "simple" },
+            options,
+          ),
+          /cannot switch/,
+        );
+        await (
+          await localFirma(second, secondInput, customer)
+        )();
+      }
+      const done = await mixedStatus(draft);
+      assert.equal(done.status, "completed");
+      assert.deepEqual(done.mixed_signing_policy, issued.mixed_signing_policy);
+      assert.ok(done.signed_pdf_key);
+      const pdf = (await storageService.getObject(done.signed_pdf_key)).body;
+      assert.deepEqual(pdf.subarray(0, firstRevision.length), firstRevision);
+      const signatures = findSignatures(pdf).filter(
+        (sig) => sig.subFilter === "ETSI.CAdES.detached",
+      );
+      assert.equal(signatures.length, 2);
+      for (const [index, signature] of signatures.entries()) {
+        const [, firstLength, restStart, restLength] = signature.byteRange;
+        const digest = createHash("sha256")
+          .update(pdf.subarray(0, firstLength))
+          .update(pdf.subarray(restStart, restStart + restLength))
+          .digest();
+        const certificate = checkSignerSignature(signature.contents, digest, {
+          level: "advanced",
+        });
+        const method = index === 0 ? firstMethod : secondMethod;
+        if (method === "certificate") {
+          assert.equal(
+            fingerprint(certificate.certificate.der),
+            index === 0 ? firstPin : secondPin,
+          );
+        } else {
+          assert.notEqual(fingerprint(certificate.certificate.der), firstPin);
+          assert.notEqual(fingerprint(certificate.certificate.der), secondPin);
+          assert.doesNotMatch(
+            certificate.subject,
+            /Riley Recipient|Casey Second/,
+          );
+        }
+      }
+      const events = await database.query<{
+        method: string;
+        provider: boolean;
+      }>(
+        `SELECT metadata->>'mixedSigningMethod' AS method, metadata ? 'providerSignature' AS provider
+         FROM audit_events WHERE envelope_id=$1 AND event='signed' ORDER BY sequence`,
+        [draft.envelopeId],
+      );
+      assert.deepEqual(
+        events.rows,
+        [firstMethod, secondMethod].map((method) => ({
+          method,
+          provider: method === "certificate",
+        })),
+      );
+    });
+  }
+}
+
 test("a mixed customer without a bound certificate must still explicitly choose simple", async () => {
   const draft = await createDraft();
   const { provider, account, env } = await trustedMixedFixture(draft);
@@ -1188,7 +1432,12 @@ test("a legacy single-signer AutoFirma pilot still works without mixed session o
   }
 });
 
-test("public HTTP API creates then sends a mixed draft once and waits for the human first turn", async () => {
+for (const choice of [false, true]) {
+  test(`public HTTP API sends a ${choice ? "v3 choice" : "legacy mixed"} draft once and waits for the human first turn`, () =>
+    testMixedApi(choice));
+}
+
+async function testMixedApi(choice: boolean) {
   const seed = await createDraft();
   const other = await createDraft();
   const { provider, customer, account, env, providerEmail } =
@@ -1325,7 +1574,13 @@ test("public HTTP API creates then sends a mixed draft once and waits for the hu
       customerSignerId: draft.signers[1]!.id,
       customerCertificateSha256: fingerprint(customer.chain[0]!),
     };
-    const body = { permittedUseConfirmed: true, mixedSigning };
+    const body = {
+      permittedUseConfirmed: true,
+      mixedSigning: {
+        ...mixedSigning,
+        ...(choice ? { mode: "each-signer-chooses" } : {}),
+      },
+    };
     function sendRequest(
       token: string,
       payload: unknown,
@@ -1425,7 +1680,7 @@ test("public HTTP API creates then sends a mixed draft once and waits for the hu
     };
     assert.equal(snapshot.status, "sent");
     assert.equal(snapshot.delivery, "email");
-    assert.equal(snapshot.signatureLevel, "advanced");
+    assert.equal(snapshot.signatureLevel, choice ? "mixed" : "advanced");
     assert.deepEqual(
       snapshot.signers.map((s) => s.status),
       ["notified", "pending"],
@@ -1437,8 +1692,13 @@ test("public HTTP API creates then sends a mixed draft once and waits for the hu
     assert.equal(
       (await sendRequest(write, { ...body, signatureLevel: "advanced" }, idem))
         .status,
-      422,
+      choice ? 400 : 422,
     );
+    if (choice)
+      assert.equal(
+        (await sendRequest(write, { ...body, expiresInDays: 3 }, idem)).status,
+        422,
+      );
     const firstOnly = await invitations();
     assert.deepEqual(
       firstOnly.map((m) => m.to),
@@ -1475,7 +1735,10 @@ test("public HTTP API creates then sends a mixed draft once and waits for the hu
     await (
       await localFirma(
         token,
-        submissionFor({ fields, name: seed.riley.name }),
+        {
+          ...submissionFor({ fields, name: seed.riley.name }),
+          ...(choice ? { mixedSigningMethod: "certificate" } : {}),
+        },
         provider,
         account,
       )
@@ -1510,7 +1773,7 @@ test("public HTTP API creates then sends a mixed draft once and waits for the hu
     );
     setEnv(Object.fromEntries(Object.keys(env).map((key) => [key, undefined])));
   }
-});
+}
 
 test("the sender can choose a provider's signature only when the install has one", async () => {
   const draft = await createDraft();

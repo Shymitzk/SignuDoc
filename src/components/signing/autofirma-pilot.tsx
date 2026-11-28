@@ -23,10 +23,12 @@ type AutoScript = {
   ): void;
 };
 
-const retry =
-  "No se pudo completar la firma. Vuelve a abrir el enlace del correo para reintentarlo.";
-
-export function AutoFirmaPilot() {
+export function AutoFirmaPilot({ locale }: { locale: "en" | "es" }) {
+  const messageFor = (es: string, en: string) => (locale === "es" ? es : en);
+  const retry = messageFor(
+    "No se pudo completar la firma. Vuelve a abrir el enlace del correo para reintentarlo.",
+    "The signature could not be completed. Open the email link again to retry.",
+  );
   const [scriptReady, setScriptReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -50,7 +52,10 @@ export function AutoFirmaPilot() {
 
       setMessage(
         result.problem === "name"
-          ? "El nombre del certificado no coincide con el del firmante de la solicitud."
+          ? messageFor(
+              "El nombre del certificado no coincide con el del firmante de la solicitud.",
+              "The name on the certificate does not match the invited signer.",
+            )
           : retry,
       );
     } catch {
@@ -72,7 +77,10 @@ export function AutoFirmaPilot() {
 
     if (!navigator.userAgent.includes("Windows") || !window.WebSocket) {
       setMessage(
-        "Para esta prueba, abre el enlace en Chrome o Edge en Windows.",
+        messageFor(
+          "Para esta prueba, abre el enlace en Chrome o Edge en Windows.",
+          "For this pilot, open the link in Chrome or Edge on Windows.",
+        ),
       );
       return;
     }
@@ -91,7 +99,10 @@ export function AutoFirmaPilot() {
         (cms) => void complete(challenge.state, cms),
         () => {
           setMessage(
-            "La firma se canceló o AutoFirma no pudo abrirse. Comprueba que esté instalada e inténtalo de nuevo.",
+            messageFor(
+              "La firma se canceló o AutoFirma no pudo abrirse. Comprueba que esté instalada e inténtalo de nuevo.",
+              "Signing was canceled or AutoFirma could not open. Make sure it is installed and retry.",
+            ),
           );
           setBusy(false);
         },
@@ -104,7 +115,7 @@ export function AutoFirmaPilot() {
 
   return (
     <main
-      lang="es"
+      lang={locale}
       className="mx-auto grid min-h-dvh max-w-xl content-center gap-5 px-6 py-12"
     >
       <Script
@@ -113,18 +124,27 @@ export function AutoFirmaPilot() {
         onReady={() => setScriptReady(true)}
         onError={() =>
           setMessage(
-            "El componente de AutoFirma no está disponible en esta instalación.",
+            messageFor(
+              "El componente de AutoFirma no está disponible en esta instalación.",
+              "The AutoFirma component is not available on this installation.",
+            ),
           )
         }
       />
-      <h1 className="text-2xl font-bold">Firma con AutoFirma</h1>
+      <h1 className="text-2xl font-bold">
+        {messageFor("Firma con AutoFirma", "Sign with AutoFirma")}
+      </h1>
       <p>
-        Abre AutoFirma en este ordenador, selecciona tu certificado y confirma
-        la firma. Tu clave privada permanece en el dispositivo.
+        {messageFor(
+          "Abre AutoFirma en este ordenador, selecciona tu certificado y confirma la firma. Tu clave privada permanece en el dispositivo.",
+          "Open AutoFirma on this computer, select your certificate and confirm the signature. Your private key stays on your device.",
+        )}
       </p>
       <div>
         <Button disabled={!scriptReady || busy} onClick={sign} type="button">
-          {busy ? "Esperando la firma…" : "Abrir AutoFirma"}
+          {busy
+            ? messageFor("Esperando la firma…", "Waiting for signature…")
+            : messageFor("Abrir AutoFirma", "Open AutoFirma")}
         </Button>
       </div>
       {message ? <p role="alert">{message}</p> : null}

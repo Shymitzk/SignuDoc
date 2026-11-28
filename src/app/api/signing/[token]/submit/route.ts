@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 
+import { mixedSigningAccountForRequest } from "@/lib/auth/route-session";
 import { getDb } from "@/lib/db/connection";
 import {
   verificationRequiredResponse,
@@ -53,6 +54,7 @@ export async function POST(
   try {
     const payload = await submitSigningForToken(token, body, {
       database: getDb(),
+      authenticatedAccountFor: () => mixedSigningAccountForRequest(request),
       verifiedMethods: verifiedMethodsForRequest(token, request),
       requestMeta: {
         ipAddress: getClientIpAddress(request.headers),

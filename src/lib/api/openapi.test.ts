@@ -118,8 +118,12 @@ test("OpenAPI only permits mixed signing on a separately sent draft", () => {
   ]);
   assert.deepEqual(DraftSendOptions.then.properties, {
     delivery: { const: "email" },
+  });
+  assert.deepEqual(DraftSendOptions.then.else.properties, {
     signatureLevel: { const: "advanced" },
   });
+  assert.equal(DraftSendOptions.then.then.properties.signatureLevel, false);
+  assert.equal(MixedSigning.properties.mode.const, "each-signer-chooses");
 });
 
 test("the OpenAPI description documents 503 for routes that email signers", () => {

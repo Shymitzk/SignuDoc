@@ -10,6 +10,8 @@ import {
   type MixedSigningOptIn,
   type MixedSigningPolicy,
 } from "./mixed-signing.ts";
+import { assertUnsignedMixedSource } from "./services/pdf-revision.ts";
+import { sha256Hex } from "./services/pdf-seal.ts";
 
 import { buildBranding, type Branding } from "./branding.ts";
 import { removeUnclaimedEnvelopeCertificates } from "./certificate-cleanup.ts";
@@ -2378,10 +2380,9 @@ export async function getEnvelopeDetailDataForUser(
     };
   }
 
-  const mixedSigning = Boolean(
-    auditEvents.findLast((event) => event.event === "sent")?.metadata
-      ?.mixedSigningPolicy,
-  );
+  const mixedEvidence = auditEvents.findLast((event) => event.event === "sent")
+    ?.metadata?.mixedSigningPolicy as { version?: number } | undefined;
+  const mixedSigning = Boolean(mixedEvidence);
   return {
     copyRecipients,
     createdAtLabel: formatLongDate(envelope.createdAt),
@@ -2403,9 +2404,12 @@ export async function getEnvelopeDetailDataForUser(
     manualReminder,
     part11: Boolean(envelope.part11),
     mixedSigning,
-    signatureTypeLabel: mixedSigning
-      ? "Mixed signatures: first signer uses AutoFirma; second signer chooses how to sign"
-      : describeSignatureType(envelope),
+    signatureTypeLabel:
+      mixedEvidence?.version === 3
+        ? "Mixed signatures: each signer chooses how to sign"
+        : mixedSigning
+          ? "Mixed signatures: first signer uses AutoFirma; second signer chooses how to sign"
+          : describeSignatureType(envelope),
     signers: signerViews,
     status: envelope.status,
     timeline,
@@ -2945,6 +2949,16 @@ export async function sendDraftEnvelope(
     const provider = configuredMixedProvider();
     const pin = provider?.pin;
     if (
+      optIn.success &&
+      optIn.data.mode &&
+      input.signatureLevel !== undefined
+    ) {
+      throw new EnvelopeMutationError(
+        "Omit signatureLevel when each signer chooses their method.",
+        400,
+      );
+    }
+    if (
       !optIn.success ||
       !pin ||
       part11 ||
@@ -2978,13 +2992,14 @@ export async function sendDraftEnvelope(
       );
     }
     const identity = normalizeMixedProviderIdentity(account);
+    const { mode, ...parties } = optIn.data;
     mixedPolicy = {
-      ...optIn.data,
+      ...parties,
       senderUserId: userId,
       providerCertificateSha256: pin,
       providerAccountEmail: identity.email,
       providerAccountName: identity.name,
-      version: 2,
+      version: mode ? 3 : 2,
     };
   }
 
@@ -3169,6 +3184,19 @@ export async function sendDraftEnvelope(
     );
   }
 
+  if (mixedPolicy?.version === 3) {
+    const { body } = await storageService.getObject(envelope.sourcePdfKey);
+    try {
+      if (sha256Hex(body) !== envelope.sourcePdfHash) throw new Error();
+      await assertUnsignedMixedSource(body);
+    } catch {
+      throw new EnvelopeMutationError(
+        "Signing by choice requires an unchanged, unsigned source PDF.",
+        409,
+      );
+    }
+  }
+
   const sentAt = Math.floor(Date.now() / 1000);
   const expiresAt = deadlineFromDays(sentAt, input.expiresInDays);
   const issuedLinks = new Map<string, IssuedSigningLink>();
@@ -3185,7 +3213,7 @@ export async function sendDraftEnvelope(
 
   try {
     await withTransaction(async (tx) => {
-      if (mixedPolicy) await allowMixedSigningWrites(tx);
+      if (mixedPolicy) await allowMixedSigningWrites(tx, mixedPolicy.version);
       const updatedEnvelope = await tx.query(
         `
           UPDATE envelopes
@@ -3496,7 +3524,9 @@ export async function sendDraftEnvelope(
         await getEnvelopeByIdForUser(userId, envelopeId, tx, { lock: true });
         const started = await queryOne(
           tx,
-          `SELECT id FROM provider_signing_sessions WHERE envelope_id = $1 LIMIT 1`,
+          `SELECT 1 FROM provider_signing_sessions WHERE envelope_id = $1
+           UNION ALL SELECT 1 FROM signers WHERE envelope_id = $1
+             AND (mixed_certificate_selected OR status = 'signed') LIMIT 1`,
           [envelopeId],
         );
         if (started) return; // The invite was usable; do not roll a mixed signing back to a draft.

@@ -4,6 +4,7 @@ import {
   SIGNER_LANGUAGES,
   LANGUAGE_NAMES,
   type SignerLocale,
+  t,
 } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
 
@@ -106,9 +107,12 @@ export function ReviewShell({
   const [reminderDays, setReminderDays] = useState<number | null>(
     DEFAULT_ENVELOPE_REMINDER_DAYS,
   );
-  const [signatureLevel, setSignatureLevel] =
-    useState<SignatureLevel>("simple");
-  const [mixedSigning, setMixedSigning] = useState(false);
+  const [signatureMode, setSignatureMode] = useState<SignatureLevel | "mixed">(
+    "simple",
+  );
+  const mixedSigning = signatureMode === "mixed";
+  const signatureLevel = mixedSigning ? "simple" : signatureMode;
+  const mixedLocale = language || record?.defaultLanguage || "en";
   const [customerFingerprint, setCustomerFingerprint] = useState("");
   const [isConfirmationOpen, setIsConfirmationOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -163,6 +167,7 @@ export function ReviewShell({
           ...(record?.mixedSigningAvailable && mixedSigning
             ? {
                 mixedSigning: {
+                  mode: "each-signer-chooses",
                   providerSignerId: mixedParties?.[0]?.id,
                   customerSignerId: mixedParties?.[1]?.id,
                   ...(customerFingerprint
@@ -507,52 +512,36 @@ export function ReviewShell({
               </p>
             </div>
 
-            {mixedParties ? (
-              <div className="well mt-4 space-y-3 p-4">
-                <label className="flex items-center gap-2">
+            {mixedParties && mixedSigning ? (
+              <div lang={mixedLocale} className="well mt-4 space-y-3 p-4">
+                <p className="text-sm">
+                  {t(mixedLocale, "review.mixedOrder", {
+                    first: mixedParties[0]!.name,
+                    second: mixedParties[1]!.name,
+                  })}
+                </p>
+                <label className="grid gap-1 text-sm">
+                  {t(mixedLocale, "review.mixedFingerprint")}
                   <input
-                    type="checkbox"
-                    checked={mixedSigning}
+                    type="text"
+                    className="field-input font-mono"
+                    value={customerFingerprint}
+                    aria-invalid={invalidCustomerFingerprint}
+                    autoComplete="off"
+                    spellCheck={false}
                     disabled={sendPhase === "sending" || Boolean(notice)}
-                    onChange={(event) => setMixedSigning(event.target.checked)}
+                    onChange={(event) =>
+                      setCustomerFingerprint(event.target.value)
+                    }
                   />
-                  Activar firma mixta para este sobre
                 </label>
-                {mixedSigning ? (
-                  <>
-                    <p className="text-sm">
-                      {mixedParties[0]?.name} debe firmar primero con AutoFirma
-                      y el certificado autorizado. Después,{" "}
-                      {mixedParties[1]?.name} debe elegir expresamente cómo
-                      firmar.
-                    </p>
-                    <label className="grid gap-1 text-sm">
-                      Huella SHA-256 pública del certificado del segundo
-                      firmante (opcional)
-                      <input
-                        type="text"
-                        className="field-input font-mono"
-                        value={customerFingerprint}
-                        aria-invalid={invalidCustomerFingerprint}
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={sendPhase === "sending" || Boolean(notice)}
-                        onChange={(event) =>
-                          setCustomerFingerprint(event.target.value)
-                        }
-                      />
-                    </label>
-                    <p className="text-sm">
-                      Introduce 64 caracteres hexadecimales en minúsculas, sin
-                      separadores. Sin huella, al cliente solo se le ofrece
-                      firma simple.
-                    </p>
-                  </>
-                ) : null}
+                <p className="text-sm">
+                  {t(mixedLocale, "review.mixedFingerprintHelp")}
+                </p>
               </div>
             ) : null}
 
-            {record.signingProvider ? (
+            {record.signingProvider || mixedParties ? (
               <div className="well mt-4 p-4">
                 <label className="grid gap-1.5">
                   <span className="text-[0.8125rem] font-semibold text-(--secondary)">
@@ -562,32 +551,45 @@ export function ReviewShell({
                     className="field-input"
                     disabled={sendPhase === "sending" || Boolean(notice)}
                     onChange={(event) =>
-                      setSignatureLevel(event.target.value as SignatureLevel)
+                      setSignatureMode(
+                        event.target.value as SignatureLevel | "mixed",
+                      )
                     }
-                    value={signatureLevel}
+                    value={signatureMode}
                   >
                     {(["simple", "advanced", "qualified"] as const)
                       .filter(
                         (level) =>
-                          level !== "qualified" ||
-                          !record.signingProvider?.advancedOnly,
+                          level === "simple" ||
+                          Boolean(
+                            record.signingProvider &&
+                            (level !== "qualified" ||
+                              !record.signingProvider.advancedOnly),
+                          ),
                       )
                       .map((level) => (
                         <option key={level} value={level}>
                           {describeSignatureLevel(
                             level,
-                            record.signingProvider!.name,
+                            record.signingProvider?.name ?? "",
                           )}
                         </option>
                       ))}
+                    {mixedParties ? (
+                      <option lang={mixedLocale} value="mixed">
+                        {t(mixedLocale, "review.mixedOptIn")}
+                      </option>
+                    ) : null}
                   </select>
                 </label>
                 <p className="mt-3 text-sm leading-6 text-(--secondary)">
-                  {signatureLevel === "simple"
-                    ? "Signers sign here, and the finished PDF is sealed by this install."
-                    : record.signingProvider.advancedOnly
-                      ? "El firmante utiliza el certificado autorizado en AutoFirma en su propio ordenador."
-                      : `Each signer proves who they are at ${record.signingProvider.name} and signs with a certificate in their own name. ${signatureLevel === "qualified" ? "A qualified signature needs a qualified certificate, which not every signer has. " : ""}Which type a document needs is a legal question; this is not legal advice.`}
+                  {mixedSigning
+                    ? t(mixedLocale, "review.mixedSummary")
+                    : signatureLevel === "simple" || !record.signingProvider
+                      ? "Signers sign here, and the finished PDF is sealed by this install."
+                      : record.signingProvider.advancedOnly
+                        ? "El firmante utiliza el certificado autorizado en AutoFirma en su propio ordenador."
+                        : `Each signer proves who they are at ${record.signingProvider.name} and signs with a certificate in their own name. ${signatureLevel === "qualified" ? "A qualified signature needs a qualified certificate, which not every signer has. " : ""}Which type a document needs is a legal question; this is not legal advice.`}
                 </p>
                 {providerLevelBlocked ? (
                   <p className="notice notice-danger mt-3" role="alert">
@@ -635,7 +637,7 @@ export function ReviewShell({
           onConfirm={handleConfirmSend}
           signatureType={
             mixedSigning && mixedParties
-              ? "Firma mixta: AutoFirma obligatoria primero; el cliente después elige su método."
+              ? t(mixedLocale, "review.mixedSummary")
               : record.signingProvider && signatureLevel !== "simple"
                 ? describeSignatureLevel(
                     signatureLevel,

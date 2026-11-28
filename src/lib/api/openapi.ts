@@ -209,7 +209,9 @@ export function buildOpenApiDocument(
             pageCount: { type: "integer" },
             sentAt: isoTime,
             signatureLevel: {
-              enum: ["simple", "advanced", "qualified"],
+              description:
+                "The signing policy. Mixed means each signer chooses their method, not that an advanced signature has been applied.",
+              enum: ["simple", "advanced", "qualified", "mixed"],
               type: "string",
             },
             signers: {
@@ -283,7 +285,7 @@ export function buildOpenApiDocument(
         },
         DraftSendOptions: {
           description:
-            "Sends an existing draft. A mixed envelope invites only the first signer until their human AutoFirma signature is accepted.",
+            "Sends an existing draft. A mixed envelope invites only the first signer until their signature is accepted.",
           allOf: [{ $ref: "#/components/schemas/SendOptions" }],
           properties: {
             mixedSigning: { $ref: "#/components/schemas/MixedSigning" },
@@ -292,17 +294,25 @@ export function buildOpenApiDocument(
           then: {
             properties: {
               delivery: { const: "email" },
-              signatureLevel: { const: "advanced" },
             },
+            if: { properties: { mixedSigning: { required: ["mode"] } } },
+            then: { properties: { signatureLevel: false } },
+            else: { properties: { signatureLevel: { const: "advanced" } } },
           },
         },
         MixedSigning: {
           type: "object",
           description:
-            "Only for a separately sent draft. Uses the persisted IDs in signers[].id, not refs. Requires the configured verified provider account and two distinct sequential signers. Defaults delivery to email and envelope signatureLevel to advanced; conflicting values are refused. The provider must also sign in person using AutoFirma.",
+            "Only for a separately sent draft. Uses the persisted IDs in signers[].id, not refs. Requires the configured verified provider account and two distinct sequential signers. Defaults delivery to email. Without mode, the first signer must use AutoFirma and signatureLevel defaults to advanced. With each-signer-chooses, omit signatureLevel.",
           additionalProperties: false,
           required: ["providerSignerId", "customerSignerId"],
           properties: {
+            mode: {
+              type: "string",
+              const: "each-signer-chooses",
+              description:
+                "Opt in to explicit signing-time choice for both parties. Once a signer starts AutoFirma, that turn cannot switch to simple signing.",
+            },
             providerSignerId: {
               type: "string",
               format: "uuid",

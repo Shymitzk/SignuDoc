@@ -326,6 +326,32 @@ export const en = {
   "finishDialog.finishSigning": "Finish signing",
   "finishDialog.meaningOfSignature": "Meaning of your signature",
   "finishDialog.password": "Password",
+  "mixed.choose": "Choose how to sign",
+  "mixed.simple": "Simple electronic signature (without your own certificate)",
+  "mixed.certificate": "Digital certificate with AutoFirma",
+  "mixed.certificateUnavailable":
+    "AutoFirma requires a linked, supported certificate. Ask the sender to verify its public fingerprint before sending a new envelope.",
+  "mixed.certificateLocked":
+    "You chose AutoFirma. Retry with your linked certificate or contact the sender. The envelope cannot switch this turn to simple signing.",
+  "mixed.chooseAvailable": "Select an available signing method explicitly.",
+  "mixed.chooseToContinue": "Choose a signing method",
+  "mixed.confirmSimple": "Confirm simple signature",
+  "mixed.continueAutoFirma": "Continue with AutoFirma",
+  "mixed.confirmCertificate":
+    "AutoFirma will ask you to sign using your linked certificate and then return you here. By continuing, you intend this signature to be binding.",
+  "mixed.certificateCommitment":
+    "Once you continue with AutoFirma, you cannot switch this turn to simple signing.",
+  "mixed.accountRequired":
+    "Sign in to the authorized account in this browser before signing.",
+  "review.mixedOptIn": "Let each signer choose how to sign",
+  "review.mixedOrder":
+    "{first} signs first. Once that signature is accepted, {second} is invited and chooses how to sign.",
+  "review.mixedFingerprint":
+    "Second signer’s public certificate fingerprint (SHA-256, optional)",
+  "review.mixedFingerprintHelp":
+    "Verify the fingerprint independently. Enter 64 lowercase hexadecimal characters without separators. Without it, the second signer can only choose simple signing.",
+  "review.mixedSummary":
+    "Mixed signing: each signer chooses when it is their turn.",
   "finishDialog.plainConfirm":
     "By clicking Finish, you confirm that your electronic signature is intended to be binding for this document.",
   "finishDialog.preparing": "Preparing...",
@@ -836,6 +862,33 @@ export const es: Partial<Record<SignerMessageKey, Message>> = {
   "finishDialog.qualified":
     "Este documento pide una firma electrónica cualificada, hecha con un certificado a su nombre.",
   "finishDialog.title": "¿Terminar de firmar?",
+  "mixed.choose": "Elige cómo quieres firmar",
+  "mixed.simple": "Firma electrónica simple (sin certificado propio)",
+  "mixed.certificate": "Certificado digital con AutoFirma",
+  "mixed.certificateUnavailable":
+    "AutoFirma requiere un certificado vinculado y admitido. Pide al remitente que verifique su huella pública antes de enviar un sobre nuevo.",
+  "mixed.certificateLocked":
+    "Has elegido AutoFirma. Reintenta con tu certificado vinculado o contacta con el remitente. No puedes cambiar este turno a firma simple.",
+  "mixed.chooseAvailable":
+    "Selecciona expresamente un método de firma disponible.",
+  "mixed.chooseToContinue": "Elige un método de firma",
+  "mixed.confirmSimple": "Confirmar firma simple",
+  "mixed.continueAutoFirma": "Continuar con AutoFirma",
+  "mixed.confirmCertificate":
+    "AutoFirma te pedirá firmar con tu certificado vinculado y después volverás aquí. Al continuar, confirmas que tu firma tiene intención de ser vinculante.",
+  "mixed.certificateCommitment":
+    "Una vez que continúes con AutoFirma, no podrás cambiar este turno a firma simple.",
+  "mixed.accountRequired":
+    "Inicia sesión con la cuenta autorizada en este navegador antes de firmar.",
+  "review.mixedOptIn": "Dejar que cada firmante elija cómo firmar",
+  "review.mixedOrder":
+    "{first} firma primero. Solo cuando se acepte su firma, se invitará a {second} para que elija cómo firmar.",
+  "review.mixedFingerprint":
+    "Huella pública del certificado del segundo firmante (SHA-256, opcional)",
+  "review.mixedFingerprintHelp":
+    "Verifica la huella por un canal independiente. Introduce 64 caracteres hexadecimales en minúsculas, sin separadores. Sin ella, el segundo firmante solo puede elegir firma simple.",
+  "review.mixedSummary":
+    "Firma mixta: cada firmante elige cómo firmar cuando llega su turno.",
   "footer.eSignatures": "Firmas electrónicas",
   "footer.eSignaturesLong": "Para qué sirve",
   "footer.poweredBy": "Con la tecnología de {name}",

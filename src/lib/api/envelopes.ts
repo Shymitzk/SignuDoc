@@ -109,12 +109,14 @@ export const apiDraftSendOptionsSchema = standardSendOptionsSchema
     }
     if (
       options.signatureLevel !== undefined &&
-      options.signatureLevel !== "advanced"
+      (options.mixedSigning.mode || options.signatureLevel !== "advanced")
     ) {
       ctx.addIssue({
         code: "custom",
         path: ["signatureLevel"],
-        message: "Mixed signing requires the advanced envelope level.",
+        message: options.mixedSigning.mode
+          ? "Omit signatureLevel when each signer chooses their method."
+          : "Mixed signing requires the advanced envelope level.",
       });
     }
   });
@@ -233,9 +235,7 @@ export async function sendEnvelopeForApi(
       senderEmail: actor.email,
       senderName: actor.name.trim() ? actor.name : actor.email,
       language: options.language,
-      signatureLevel:
-        options.signatureLevel ??
-        (options.mixedSigning ? "advanced" : undefined),
+      signatureLevel: options.signatureLevel,
       userAgent: actor.userAgent,
     },
     { database },

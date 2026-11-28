@@ -119,7 +119,8 @@ const ENVELOPE_COLUMNS = `
   e.declined_at AS "declinedAt",
   e.voided_at AS "voidedAt",
   e.expires_at AS "expiresAt",
-  e.signature_level AS "signatureLevel",
+  CASE WHEN e.mixed_signing_policy->>'version' = '3' THEN 'mixed'
+    ELSE e.signature_level END AS "signatureLevel",
   e.api_metadata AS "apiMetadata",
   e.delivery,
   e.created_at AS "createdAt"

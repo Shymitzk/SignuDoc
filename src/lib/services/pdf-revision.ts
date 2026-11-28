@@ -298,6 +298,26 @@ export function signedContentDigest(signedContent: Buffer): Buffer {
   return createHash("sha256").update(signedContent).digest();
 }
 
+/** A mixed choice envelope never normalizes an already signed source. */
+export async function assertUnsignedMixedSource(source: Uint8Array) {
+  const document = await PDFDocument.load(source, { updateMetadata: false });
+  const name = PDFName.of;
+  if (
+    document.catalog.has(name("Perms")) ||
+    document.context
+      .enumerateIndirectObjects()
+      .some(
+        ([, object]) =>
+          object instanceof PDFDict &&
+          (object.has(name("ByteRange")) ||
+            object.get(name("Type")) === name("Sig")),
+      ) ||
+    /\/ByteRange\s*\[/.test(Buffer.from(source).toString("latin1"))
+  ) {
+    throw new Error("An already signed or certified PDF cannot be normalized.");
+  }
+}
+
 /**
  * Revision 0: the source document, with any form it had flattened, saved
  * so that later revisions can be added to it (a classic cross-reference

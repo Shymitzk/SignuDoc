@@ -108,6 +108,12 @@ export const signingPayloadSchema = z.object({
     })
     .nullable()
     .optional(),
+  mixedSignerChoice: z
+    .object({
+      certificateAvailable: z.boolean(),
+      certificateSelected: z.boolean(),
+    })
+    .optional(),
   mixedCustomerChoice: z
     .object({ certificateAvailable: z.boolean() })
     .optional(),

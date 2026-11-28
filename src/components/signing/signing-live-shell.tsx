@@ -536,19 +536,25 @@ export function SigningLiveShell({
   const part11 = record.part11 ?? null;
   // Signed with a certificate in the signer's own name: Finish goes to the
   // signing provider, which signs, then sends the signer back.
-  const customerChoice = record.mixedCustomerChoice;
+  const mixedChoice = record.mixedSignerChoice ?? record.mixedCustomerChoice;
+  const certificateLocked =
+    record.mixedSignerChoice?.certificateSelected ?? false;
+  const certificateAvailable =
+    mixedChoice?.certificateAvailable === true &&
+    Boolean(record.providerSignature);
   const [mixedMethod, setMixedMethod] = useState<
     "certificate" | "simple" | null
   >(null);
   const offeredProviderSignature = record.providerSignature ?? null;
   const providerSignature =
-    customerChoice && mixedMethod !== "certificate"
+    mixedChoice && mixedMethod !== "certificate"
       ? null
       : offeredProviderSignature;
   const missingMixedMethod = Boolean(
-    customerChoice &&
+    mixedChoice &&
     (!mixedMethod ||
-      (mixedMethod === "certificate" && !offeredProviderSignature)),
+      (mixedMethod === "simple" && certificateLocked) ||
+      (mixedMethod === "certificate" && !certificateAvailable)),
   );
   // An approver reviews the document and approves or rejects it. They have
   // no fields, and Finish and Decline become Approve and Reject.
@@ -848,9 +854,7 @@ export function SigningLiveShell({
                 }
               : {
                   ...buildSigningSubmissionPayload(record, enteredValues),
-                  ...(customerChoice
-                    ? { mixedSigningMethod: mixedMethod }
-                    : {}),
+                  ...(mixedChoice ? { mixedSigningMethod: mixedMethod } : {}),
                   ...(part11
                     ? {
                         reauthentication: {
@@ -1488,28 +1492,30 @@ export function SigningLiveShell({
             }
 
             setIsFinishDialogOpen(false);
+            setMixedMethod(null);
             setSubmitError(null);
           }}
         >
-          {customerChoice ? (
-            <fieldset className="grid gap-2 text-sm" disabled={isSubmitting}>
+          {mixedChoice ? (
+            <fieldset
+              className="grid min-w-0 gap-2 text-sm"
+              disabled={isSubmitting}
+            >
               <legend className="mb-2 font-semibold">
-                {locale === "es"
-                  ? "Elige cómo quieres firmar"
-                  : "Choose how to sign"}
+                {t(locale, "mixed.choose")}
               </legend>
-              <label className="flex items-center gap-2">
-                <input
-                  type="radio"
-                  name="mixed-signing-method"
-                  checked={mixedMethod === "simple"}
-                  onChange={() => setMixedMethod("simple")}
-                />
-                {locale === "es"
-                  ? "Firma electrónica simple (sin certificado propio)"
-                  : "Simple electronic signature (no signer certificate)"}
-              </label>
-              {customerChoice.certificateAvailable ? (
+              {!certificateLocked ? (
+                <label className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="mixed-signing-method"
+                    checked={mixedMethod === "simple"}
+                    onChange={() => setMixedMethod("simple")}
+                  />
+                  {t(locale, "mixed.simple")}
+                </label>
+              ) : null}
+              {certificateAvailable ? (
                 <label className="flex items-center gap-2">
                   <input
                     type="radio"
@@ -1517,10 +1523,18 @@ export function SigningLiveShell({
                     checked={mixedMethod === "certificate"}
                     onChange={() => setMixedMethod("certificate")}
                   />
-                  {locale === "es"
-                    ? "Mi certificado vinculado por el remitente, mediante AutoFirma"
-                    : "My certificate linked by the sender, using AutoFirma"}
+                  {t(locale, "mixed.certificate")}
                 </label>
+              ) : null}
+              {certificateLocked ? (
+                <p className="text-(--secondary)">
+                  {t(locale, "mixed.certificateLocked")}
+                </p>
+              ) : null}
+              {!certificateAvailable ? (
+                <p className="text-(--secondary)">
+                  {t(locale, "mixed.certificateUnavailable")}
+                </p>
               ) : null}
             </fieldset>
           ) : null}
@@ -1528,6 +1542,22 @@ export function SigningLiveShell({
             <p className="text-sm leading-6 text-(--secondary)">
               {t(locale, "approval.finish.confirm")}
             </p>
+          ) : mixedChoice ? (
+            mixedMethod && !missingMixedMethod ? (
+              <p className="text-sm leading-6 text-(--secondary)">
+                {t(
+                  locale,
+                  mixedMethod === "certificate"
+                    ? "mixed.confirmCertificate"
+                    : "finishDialog.plainConfirm",
+                )}
+                {mixedMethod === "certificate" &&
+                record.mixedSignerChoice &&
+                !certificateLocked
+                  ? ` ${t(locale, "mixed.certificateCommitment")}`
+                  : null}
+              </p>
+            ) : null
           ) : providerSignature ? (
             <div className="grid gap-3 text-sm leading-6 text-(--secondary)">
               <p>
@@ -1601,11 +1631,13 @@ export function SigningLiveShell({
               {submitError}
             </div>
           ) : null}
-          <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+          <div className="flex min-w-0 flex-col-reverse gap-3 sm:flex-row sm:flex-wrap sm:justify-end">
             <ShellButton
+              className="h-auto min-w-0 max-w-full whitespace-normal py-2 text-center"
               disabled={isDeclining || isSubmitting}
               onClick={() => {
                 setIsFinishDialogOpen(false);
+                setMixedMethod(null);
                 setSubmitError(null);
               }}
               variant="secondary"
@@ -1613,6 +1645,7 @@ export function SigningLiveShell({
               {t(locale, "finishDialog.back")}
             </ShellButton>
             <ShellButton
+              className="h-auto min-w-0 max-w-full whitespace-normal py-2 text-center"
               disabled={!isReauthReady || missingMixedMethod}
               loading={isSubmitting}
               onClick={handleFinishSigning}
@@ -1621,15 +1654,31 @@ export function SigningLiveShell({
                 ? isSubmitting
                   ? t(locale, "approval.approving")
                   : t(locale, "approval.approve")
-                : providerSignature
-                  ? isSubmitting
-                    ? t(locale, "finishDialog.preparing")
-                    : t(locale, "finishDialog.continueToProvider", {
-                        provider: providerSignature.providerName,
-                      })
-                  : isSubmitting
-                    ? t(locale, "finishDialog.finishing")
-                    : t(locale, "finishDialog.finishSigning")}
+                : mixedChoice
+                  ? missingMixedMethod
+                    ? t(locale, "mixed.chooseToContinue")
+                    : mixedMethod === "certificate"
+                      ? t(
+                          locale,
+                          isSubmitting
+                            ? "finishDialog.preparing"
+                            : "mixed.continueAutoFirma",
+                        )
+                      : t(
+                          locale,
+                          isSubmitting
+                            ? "finishDialog.finishing"
+                            : "mixed.confirmSimple",
+                        )
+                  : providerSignature
+                    ? isSubmitting
+                      ? t(locale, "finishDialog.preparing")
+                      : t(locale, "finishDialog.continueToProvider", {
+                          provider: providerSignature.providerName,
+                        })
+                    : isSubmitting
+                      ? t(locale, "finishDialog.finishing")
+                      : t(locale, "finishDialog.finishSigning")}
             </ShellButton>
           </div>
         </DialogFrame>
@@ -2644,8 +2693,8 @@ function DialogFrame({
         lang={locale}
         className={
           wide
-            ? "max-h-[calc(100dvh-2rem)] max-w-[min(760px,calc(100%-2rem))] overflow-y-auto p-0 sm:max-w-[min(760px,calc(100%-2rem))]"
-            : "max-h-[calc(100dvh-2rem)] max-w-[600px] overflow-y-auto p-0"
+            ? "max-h-[calc(100dvh-2rem)] max-w-[min(760px,calc(100%-2rem))] overflow-y-auto p-0 sm:max-w-[min(760px,calc(100%-2rem))] sm:p-0"
+            : "max-h-[calc(100dvh-2rem)] max-w-[min(600px,calc(100%-2rem))] overflow-y-auto p-0 sm:max-w-[min(600px,calc(100%-2rem))] sm:p-0"
         }
         onCloseAutoFocus={(event) => {
           if (
