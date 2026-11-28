@@ -1,7 +1,7 @@
 import { MAX_JSON_BODY_BYTES, readBodyWithin } from "@/lib/api/body";
 import { apiError, bodyTooLarge } from "@/lib/api/http";
 import {
-  apiSendOptionsSchema,
+  apiDraftSendOptionsSchema,
   describeZodError,
   getApiEnvelope,
   sendEnvelopeForApi,
@@ -34,7 +34,7 @@ export async function POST(request: Request, context: Context) {
         return apiError(400, "invalid_request", "The body is not valid JSON.");
       }
 
-      const options = apiSendOptionsSchema.safeParse(body);
+      const options = apiDraftSendOptionsSchema.safeParse(body);
 
       if (!options.success) {
         return apiError(
@@ -57,6 +57,7 @@ export async function POST(request: Request, context: Context) {
             };
       };
 
+      const mixed = options.data.mixedSigning !== undefined;
       return runIdempotently(
         api,
         `POST /api/v1/envelopes/${id}/send`,
@@ -68,7 +69,13 @@ export async function POST(request: Request, context: Context) {
         },
         readBack,
         [API_SEND_LIMIT],
-      );
+      ).catch((error: unknown) => {
+        // On this path, a raw database/transport error may contain protected
+        // policy data. Known API errors already become responses inside the runner.
+        if (mixed)
+          throw new Error("Unexpected failure sending a mixed signing draft.");
+        throw error;
+      });
     },
   );
 }

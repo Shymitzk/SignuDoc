@@ -181,6 +181,28 @@ Things to know:
   rather than a second one. Use one key per thing you mean to send, such as
   the invoice number.
 
+### Mixed signing with AutoFirma
+
+Create the draft first (`POST /api/v1/envelopes`, without `send`), or fetch an existing draft (`GET /api/v1/envelopes/{id}`), and read its persisted `signers[].id` values. Then send it separately with a write key belonging to the draft owner and configured verified provider account. The first signer must match that account's email and name. The draft must have exactly two signers in distinct steps (provider first), no approvers and no Part 11. Do not pass `mixedSigning` at creation, including inside `send` when creating from a PDF or template; that is refused.
+
+`POST /api/v1/envelopes/{id}/send`:
+
+```json
+{
+  "permittedUseConfirmed": true,
+  "delivery": "email",
+  "signatureLevel": "advanced",
+  "mixedSigning": {
+    "providerSignerId": "233b866c-d139-4ea0-b672-1ca55eaa7042",
+    "customerSignerId": "ae45e05e-0640-4093-8042-03ca6beaa2ab"
+  }
+}
+```
+
+If omitted, `delivery` and `signatureLevel` are fixed to `email` and `advanced` in mixed mode; contradictory values are rejected. `advanced` identifies the envelope policy, not the customer's eventual method. Use signer IDs, not the creation `ref` values. Optionally set `mixedSigning.customerCertificateSha256` to 64 lowercase hexadecimal characters for the customer's public certificate; without it the customer must explicitly select simple signing. See [mixed-signing configuration](autofirma-mixed.md).
+
+Use `Idempotency-Key` on the separate send, and reuse the same body and key on retry. The response initially reports `sent` with the provider `notified` and customer `pending`. The API does not sign or provide an embedded link: the provider receives the first invitation and must sign in person in a verified session with AutoFirma. Only after that signature is accepted does the customer become `notified` and receive a link. Use `GET /api/v1/envelopes/{id}` for the current status rather than the replayed send response.
+
 ### PDFs over 4 MB
 
 On Vercel a request to the app can carry at most 4.5 MB, so a bigger PDF (up
@@ -276,7 +298,7 @@ To know when something happens without asking again and again, use
 | `POST /api/v1/envelopes`                                    | write  | Creates an envelope, and sends it if asked.                                                                                                                                                             |
 | `GET /api/v1/envelopes`                                     | read   | Lists envelopes, newest first: `?status=`, `?limit=` (up to 100, 25 by default), and `?cursor=` with the `nextCursor` of the page before.                                                               |
 | `GET /api/v1/envelopes/{id}`                                | read   | One envelope.                                                                                                                                                                                           |
-| `POST /api/v1/envelopes/{id}/send`                          | write  | Sends a draft. Body: the `send` options above.                                                                                                                                                          |
+| `POST /api/v1/envelopes/{id}/send`                          | write  | Sends a draft. Accepts the `send` options above and [mixed signing](#mixed-signing-with-autofirma).                                                                                                     |
 | `POST /api/v1/envelopes/{id}/void`                          | write  | Voids a sent envelope. Body: `{"reason": "…"}`, required on Part 11 installs.                                                                                                                           |
 | `POST /api/v1/envelopes/{id}/remind`                        | write  | Emails a reminder to each signer whose turn it is, at most once a day as in the web app. Too soon gets 429 with `Retry-After`.                                                                          |
 | `POST /api/v1/envelopes/{id}/signers/{signerId}/embed-link` | write  | A signing link for an embedded envelope, to show in a frame. Body: `{"origin": "https://…"}`. See [Embedded signing](#embedded-signing).                                                                |

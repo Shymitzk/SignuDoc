@@ -4,6 +4,7 @@ import { MAX_JSON_BODY_BYTES, readBodyWithin } from "@/lib/api/body";
 import { apiError, bodyTooLarge } from "@/lib/api/http";
 import {
   apiSendOptionsSchema,
+  mixedSigningOnCreateSchema,
   describeZodError,
   getApiEnvelope,
   markEnvelopeAsApiMade,
@@ -32,6 +33,7 @@ const bodySchema = z.object({
       { message: "Metadata must be at most 2048 bytes of JSON." },
     )
     .optional(),
+  mixedSigning: mixedSigningOnCreateSchema,
   send: apiSendOptionsSchema.optional(),
   signers: z
     .array(

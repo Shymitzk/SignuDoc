@@ -90,6 +90,38 @@ test("the OpenAPI description gives this install's signer limit", () => {
   assert.equal(fromTemplate.maxItems, 40);
 });
 
+test("OpenAPI only permits mixed signing on a separately sent draft", () => {
+  const document = buildOpenApiDocument("https://sign.example.com/api/v1");
+  const { DraftSendOptions, CreateSendOptions, MixedSigning, CreateEnvelope } =
+    document.components.schemas;
+  const send =
+    document.paths["/envelopes/{id}/send"].post.requestBody.content[
+      "application/json"
+    ].schema;
+  const createFromTemplate =
+    document.paths["/templates/{id}/envelopes"].post.requestBody.content[
+      "application/json"
+    ].schema;
+  assert.equal(send.$ref, "#/components/schemas/DraftSendOptions");
+  assert.equal(
+    CreateEnvelope.properties.send.$ref,
+    "#/components/schemas/CreateSendOptions",
+  );
+  assert.equal(
+    createFromTemplate.properties.send.$ref,
+    "#/components/schemas/CreateSendOptions",
+  );
+  assert.equal(CreateSendOptions.properties.mixedSigning, false);
+  assert.deepEqual(MixedSigning.required, [
+    "providerSignerId",
+    "customerSignerId",
+  ]);
+  assert.deepEqual(DraftSendOptions.then.properties, {
+    delivery: { const: "email" },
+    signatureLevel: { const: "advanced" },
+  });
+});
+
 test("the OpenAPI description documents 503 for routes that email signers", () => {
   const document = buildOpenApiDocument("https://sign.example.com/api/v1");
 

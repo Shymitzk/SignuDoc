@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID, sign, X509Certificate } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { registerHooks } from "node:module";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -11,6 +13,7 @@ import { PDFDocument, StandardFonts } from "pdf-lib";
 import pg from "pg";
 
 import { parseAutoFirmaChallenge } from "./autofirma.ts";
+import { createApiKey } from "./api-keys.ts";
 import { replaceDbPoolForTests } from "./db/connection.ts";
 import { openTestDatabase } from "./db/test-database.ts";
 import { ELECTRONIC_RECORDS_DISCLOSURE_VERSION } from "./electronic-records-disclosure.ts";
@@ -1182,6 +1185,330 @@ test("a legacy single-signer AutoFirma pilot still works without mixed session o
       SIGNING_PROVIDER: undefined,
       AUTOFIRMA_TEST_CERT_SHA256: undefined,
     });
+  }
+});
+
+test("public HTTP API creates then sends a mixed draft once and waits for the human first turn", async () => {
+  const seed = await createDraft();
+  const other = await createDraft();
+  const { provider, customer, account, env, providerEmail } =
+    await trustedMixedFixture(seed);
+  setEnv(env);
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier.startsWith("@/"))
+        return nextResolve(
+          new URL(`../${specifier.slice(2)}.ts`, import.meta.url).href,
+          context,
+        );
+      if (/^next\/[a-z-]+$/.test(specifier))
+        return nextResolve(`${specifier}.js`, context);
+      return nextResolve(specifier, context);
+    },
+  });
+  const keys: string[] = [];
+  let server: ReturnType<typeof createServer> | undefined;
+  try {
+    const create = (await import("../app/api/v1/envelopes/route.ts")).POST;
+    const send = (await import("../app/api/v1/envelopes/[id]/send/route.ts"))
+      .POST;
+    // Real HTTP framing and real Next handlers, without a separate server
+    // process sharing fixtures or a real mail/provider endpoint.
+    server = createServer(async (incoming, outgoing) => {
+      try {
+        const buffers: Buffer[] = [];
+        for await (const chunk of incoming) buffers.push(Buffer.from(chunk));
+        const url = new URL(incoming.url ?? "", "http://localhost");
+        const request = new Request(url, {
+          method: "POST",
+          headers: incoming.headers as Record<string, string>,
+          body: Buffer.concat(buffers),
+        });
+        const match = /^\/api\/v1\/envelopes\/([^/]+)\/send$/.exec(
+          url.pathname,
+        );
+        const result = match
+          ? await send(request, { params: Promise.resolve({ id: match[1]! }) })
+          : await create(request);
+        outgoing.writeHead(result.status, Object.fromEntries(result.headers));
+        outgoing.end(Buffer.from(await result.arrayBuffer()));
+      } catch {
+        outgoing.writeHead(500).end();
+      }
+    });
+    const listener = server;
+    await new Promise<void>((resolve) =>
+      listener.listen(0, "127.0.0.1", resolve),
+    );
+    const address = listener.address();
+    assert.ok(address && typeof address === "object");
+    const url = `http://127.0.0.1:${address.port}/api/v1/envelopes`;
+    const otherEmail = `${other.userId}@example.test`;
+    await database.query(
+      `UPDATE public."user" SET role='admin', "emailVerified"=true WHERE id=ANY($1)`,
+      [[seed.userId, other.userId]],
+    );
+    async function key(userId: string, email: string, scope: "read" | "write") {
+      const issued = await createApiKey(
+        { userId, email },
+        { scope, expiresInDays: null, name: "Synthetic mixed API fixture" },
+        database,
+      );
+      keys.push(issued.summary.id);
+      return issued.key;
+    }
+    const write = await key(seed.userId, providerEmail, "write");
+    const read = await key(seed.userId, providerEmail, "read");
+    const outsider = await key(other.userId, otherEmail, "write");
+    const document = await PDFDocument.create();
+    document.addPage([612, 792]);
+    const source = await document.save();
+    const customerEmail = `api-customer+${seed.userId}@example.test`;
+    const draftInput = {
+      title: "Synthetic mixed API",
+      signers: [
+        { name: seed.riley.name, email: providerEmail, ref: "first" },
+        { name: seed.casey.name, email: customerEmail, ref: "second" },
+      ],
+      fields: ["first", "second"].map((signer, i) => ({
+        signer,
+        page: 1,
+        type: "signature",
+        required: true,
+        width: 0.3,
+        height: 0.06,
+        x: 0.1 + i * 0.4,
+        y: 0.6,
+      })),
+    };
+    const requested = {
+      providerSignerId: seed.riley.id,
+      customerSignerId: seed.casey.id,
+    };
+    function createRequest(data: Record<string, unknown>, token = write) {
+      const form = new FormData();
+      form.set("data", JSON.stringify(data));
+      form.set(
+        "file",
+        new Blob([new Uint8Array(source)], { type: "application/pdf" }),
+        "contract.pdf",
+      );
+      return fetch(url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: form,
+      });
+    }
+    assert.equal(
+      (
+        await createRequest({
+          ...draftInput,
+          send: { permittedUseConfirmed: true, mixedSigning: requested },
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (await createRequest({ ...draftInput, mixedSigning: requested })).status,
+      400,
+    );
+    const made = await createRequest(draftInput);
+    assert.equal(made.status, 201, await made.clone().text());
+    const draft = (await made.json()) as {
+      id: string;
+      status: string;
+      signers: { id: string; status: string }[];
+    };
+    assert.equal(draft.status, "draft");
+    const mixedSigning = {
+      providerSignerId: draft.signers[0]!.id,
+      customerSignerId: draft.signers[1]!.id,
+      customerCertificateSha256: fingerprint(customer.chain[0]!),
+    };
+    const body = { permittedUseConfirmed: true, mixedSigning };
+    function sendRequest(
+      token: string,
+      payload: unknown,
+      idem?: string,
+      id = draft.id,
+    ) {
+      return fetch(`${url}/${id}/send`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          ...(idem ? { "idempotency-key": idem } : {}),
+        },
+        body: JSON.stringify(payload),
+      });
+    }
+    assert.equal((await sendRequest(read, body)).status, 403);
+    await database.query(
+      `UPDATE public."user" SET "emailVerified"=false WHERE id=$1`,
+      [seed.userId],
+    );
+    assert.equal((await sendRequest(write, body)).status, 401);
+    await database.query(
+      `UPDATE public."user" SET "emailVerified"=true WHERE id=$1`,
+      [seed.userId],
+    );
+    assert.equal((await sendRequest(outsider, body)).status, 404);
+    assert.equal(
+      (
+        await sendRequest(
+          outsider,
+          { ...body, mixedSigning: mixedOptIn(other) },
+          undefined,
+          other.envelopeId,
+        )
+      ).status,
+      403,
+    );
+    assert.equal(
+      (await sendRequest(write, { ...body, delivery: "embedded" })).status,
+      400,
+    );
+    assert.equal(
+      (await sendRequest(write, { ...body, signatureLevel: "simple" })).status,
+      400,
+    );
+    assert.equal(
+      (await sendRequest(write, { ...body, signatureLevel: "qualified" }))
+        .status,
+      400,
+    );
+    assert.equal(
+      (await sendRequest(write, { ...body, mixedSigning: null })).status,
+      400,
+    );
+    assert.equal(
+      (
+        await sendRequest(write, {
+          ...body,
+          mixedSigning: {
+            providerSignerId: mixedSigning.customerSignerId,
+            customerSignerId: mixedSigning.providerSignerId,
+          },
+        })
+      ).status,
+      400,
+    );
+    const outbox = path.join(storageDir, "outbox");
+    async function invitations() {
+      const messages = await Promise.all(
+        (await readdir(outbox).catch(() => []))
+          .filter((f) => f.endsWith(".json"))
+          .map(
+            async (f) =>
+              JSON.parse(await readFile(path.join(outbox, f), "utf8")) as {
+                template: string;
+                to: string[];
+                text: string;
+              },
+          ),
+      );
+      return messages.filter(
+        (m) =>
+          m.template === "signing_invitation" &&
+          m.to.some((x) => x === providerEmail || x === customerEmail),
+      );
+    }
+    assert.deepEqual(await invitations(), []);
+    const idem = `mixed-${seed.userId}`;
+    const sent = await sendRequest(write, body, idem);
+    assert.equal(sent.status, 200, await sent.clone().text());
+    const snapshot = (await sent.json()) as {
+      delivery: string;
+      signatureLevel: string;
+      status: string;
+      signers: { status: string }[];
+    };
+    assert.equal(snapshot.status, "sent");
+    assert.equal(snapshot.delivery, "email");
+    assert.equal(snapshot.signatureLevel, "advanced");
+    assert.deepEqual(
+      snapshot.signers.map((s) => s.status),
+      ["notified", "pending"],
+    );
+    const replay = await sendRequest(write, body, idem);
+    assert.equal(replay.status, 200);
+    assert.equal(replay.headers.get("Idempotent-Replayed"), "true");
+    assert.deepEqual(await replay.json(), snapshot);
+    assert.equal(
+      (await sendRequest(write, { ...body, signatureLevel: "advanced" }, idem))
+        .status,
+      422,
+    );
+    const firstOnly = await invitations();
+    assert.deepEqual(
+      firstOnly.map((m) => m.to),
+      [[providerEmail]],
+    );
+    const token = firstOnly[0]?.text.match(/\/sign\/([A-Za-z0-9_-]+)/)?.[1];
+    assert.ok(token);
+    await assert.rejects(
+      recordSignerConsent(
+        token,
+        {
+          language: "en",
+          disclosureVersion: ELECTRONIC_RECORDS_DISCLOSURE_VERSION,
+        },
+        { database },
+      ),
+      SigningMutationError,
+    );
+    await recordSignerConsent(
+      token,
+      {
+        language: "en",
+        disclosureVersion: ELECTRONIC_RECORDS_DISCLOSURE_VERSION,
+      },
+      { database, authenticatedAccountFor: async () => account },
+    );
+    const fields = (
+      await database.query<{ id: string; type: string }>(
+        "SELECT id,type FROM fields WHERE signer_id=$1",
+        [mixedSigning.providerSignerId],
+      )
+    ).rows;
+    assert.equal(fields.length, 1);
+    await (
+      await localFirma(
+        token,
+        submissionFor({ fields, name: seed.riley.name }),
+        provider,
+        account,
+      )
+    )();
+    assert.deepEqual(
+      (await invitations()).flatMap((m) => m.to).sort(),
+      [providerEmail, customerEmail].sort(),
+    );
+    const now = await database.query<{ status: string }>(
+      "SELECT status FROM signers WHERE envelope_id=$1 ORDER BY sign_order",
+      [draft.id],
+    );
+    assert.deepEqual(
+      now.rows.map((s) => s.status),
+      ["signed", "notified"],
+    );
+    const envelope = await database.query(
+      "SELECT status, signed_pdf_key FROM envelopes WHERE id=$1",
+      [draft.id],
+    );
+    assert.deepEqual(envelope.rows[0], {
+      status: "sent",
+      signed_pdf_key: null,
+    });
+  } finally {
+    if (server?.listening)
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    hooks.deregister();
+    await database.query(
+      "DELETE FROM api_idempotency WHERE api_key_id=ANY($1)",
+      [keys],
+    );
+    setEnv(Object.fromEntries(Object.keys(env).map((key) => [key, undefined])));
   }
 });
 

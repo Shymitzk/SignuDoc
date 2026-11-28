@@ -129,7 +129,7 @@ export function buildOpenApiDocument(
                 "Up to 2048 bytes of JSON, returned with the envelope.",
               type: "object",
             },
-            send: { $ref: "#/components/schemas/SendOptions" },
+            send: { $ref: "#/components/schemas/CreateSendOptions" },
             signers: {
               items: {
                 properties: {
@@ -280,6 +280,53 @@ export function buildOpenApiDocument(
           },
           required: ["signer", "type", "page", "x", "y", "width", "height"],
           type: "object",
+        },
+        DraftSendOptions: {
+          description:
+            "Sends an existing draft. A mixed envelope invites only the first signer until their human AutoFirma signature is accepted.",
+          allOf: [{ $ref: "#/components/schemas/SendOptions" }],
+          properties: {
+            mixedSigning: { $ref: "#/components/schemas/MixedSigning" },
+          },
+          if: { required: ["mixedSigning"] },
+          then: {
+            properties: {
+              delivery: { const: "email" },
+              signatureLevel: { const: "advanced" },
+            },
+          },
+        },
+        MixedSigning: {
+          type: "object",
+          description:
+            "Only for a separately sent draft. Uses the persisted IDs in signers[].id, not refs. Requires the configured verified provider account and two distinct sequential signers. Defaults delivery to email and envelope signatureLevel to advanced; conflicting values are refused. The provider must also sign in person using AutoFirma.",
+          additionalProperties: false,
+          required: ["providerSignerId", "customerSignerId"],
+          properties: {
+            providerSignerId: {
+              type: "string",
+              format: "uuid",
+              description:
+                "First signer's ID; their identity must match the configured account.",
+            },
+            customerSignerId: {
+              type: "string",
+              format: "uuid",
+              description: "Second signer's ID, in a later step.",
+            },
+            customerCertificateSha256: {
+              type: "string",
+              pattern: "^[a-f0-9]{64}$",
+              description:
+                "Optional fingerprint of the customer's public certificate. Without it the customer must explicitly select simple signing.",
+            },
+          },
+        },
+        CreateSendOptions: {
+          description:
+            "Standard options for create-and-send. A mixed policy requires a separately sent draft.",
+          allOf: [{ $ref: "#/components/schemas/SendOptions" }],
+          properties: { mixedSigning: false },
         },
         SendOptions: {
           properties: {
@@ -633,7 +680,7 @@ export function buildOpenApiDocument(
           requestBody: {
             content: {
               "application/json": {
-                schema: { $ref: "#/components/schemas/SendOptions" },
+                schema: { $ref: "#/components/schemas/DraftSendOptions" },
               },
             },
             required: true,
@@ -806,7 +853,7 @@ export function buildOpenApiDocument(
                         "Up to 2048 bytes of JSON, returned with the envelope.",
                       type: "object",
                     },
-                    send: { $ref: "#/components/schemas/SendOptions" },
+                    send: { $ref: "#/components/schemas/CreateSendOptions" },
                     signers: {
                       description: "One per role, in the template's order.",
                       items: {

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { SIGNER_LANGUAGES } from "../i18n.ts";
+import { mixedSigningOptInSchema } from "../mixed-signing.ts";
 
 import { getDb, type DbExecutor, type DbPool } from "../db/connection.ts";
 import {
@@ -68,12 +69,15 @@ const metadataSchema = z
     },
   );
 
-export const apiSendOptionsSchema = z.object({
-  // Mixed policies bind existing signer IDs, and are set from the review UI.
-  // Do not silently fall back to ordinary signing if an API caller asks for one.
-  mixedSigning: z
-    .never({ error: "Activate mixed signing from the envelope review page." })
-    .optional(),
+// Never silently discard an explicit mixed-policy request on create.
+export const mixedSigningOnCreateSchema = z
+  .never({
+    error:
+      "Create the draft first, then set mixedSigning on POST /envelopes/{id}/send using its signer IDs.",
+  })
+  .optional();
+
+const standardSendOptionsSchema = z.object({
   language: z.enum(SIGNER_LANGUAGES).optional(),
   delivery: z.enum(["email", "embedded"]).optional(),
   expiresInDays: deadlineDaysSchema.optional(),
@@ -84,6 +88,36 @@ export const apiSendOptionsSchema = z.object({
   reminderIntervalDays: reminderIntervalDaysSchema.optional(),
   signatureLevel: z.enum(["simple", "advanced", "qualified"]).optional(),
 });
+
+export const apiSendOptionsSchema = standardSendOptionsSchema.extend({
+  mixedSigning: mixedSigningOnCreateSchema,
+});
+
+/** A separately sent draft already has its persisted signer IDs. */
+export const apiDraftSendOptionsSchema = standardSendOptionsSchema
+  .extend({
+    mixedSigning: mixedSigningOptInSchema.optional(),
+  })
+  .superRefine((options, ctx) => {
+    if (!options.mixedSigning) return;
+    if (options.delivery !== undefined && options.delivery !== "email") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["delivery"],
+        message: "Mixed signing requires email delivery.",
+      });
+    }
+    if (
+      options.signatureLevel !== undefined &&
+      options.signatureLevel !== "advanced"
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["signatureLevel"],
+        message: "Mixed signing requires the advanced envelope level.",
+      });
+    }
+  });
 
 const apiSignerSchema = z.object({
   language: z.enum(SIGNER_LANGUAGES).optional(),
@@ -121,6 +155,7 @@ export const apiCreateEnvelopeSchema = z
       .optional(),
     fields: z.array(apiFieldSchema).min(1).max(MAX_API_FIELDS),
     metadata: metadataSchema.optional(),
+    mixedSigning: mixedSigningOnCreateSchema,
     send: apiSendOptionsSchema.optional(),
     // The install's own limit, MAX_SIGNERS_PER_ENVELOPE, is checked when
     // the signers are saved, as in the web app.
@@ -154,7 +189,7 @@ export const apiCreateEnvelopeSchema = z
   });
 
 export type ApiCreateEnvelopeInput = z.infer<typeof apiCreateEnvelopeSchema>;
-export type ApiSendOptions = z.infer<typeof apiSendOptionsSchema>;
+export type ApiSendOptions = z.infer<typeof apiDraftSendOptionsSchema>;
 
 export type ApiActor = {
   apiKeyId: string;
@@ -189,14 +224,18 @@ export async function sendEnvelopeForApi(
     envelopeId,
     {
       apiKeyId: actor.apiKeyId,
-      delivery: options.delivery,
+      delivery:
+        options.delivery ?? (options.mixedSigning ? "email" : undefined),
+      mixedSigning: options.mixedSigning,
       expiresInDays: options.expiresInDays,
       ipAddress: actor.ipAddress,
       reminderIntervalDays: options.reminderIntervalDays,
       senderEmail: actor.email,
       senderName: actor.name.trim() ? actor.name : actor.email,
       language: options.language,
-      signatureLevel: options.signatureLevel,
+      signatureLevel:
+        options.signatureLevel ??
+        (options.mixedSigning ? "advanced" : undefined),
       userAgent: actor.userAgent,
     },
     { database },
