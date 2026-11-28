@@ -1588,6 +1588,7 @@ export function SigningLiveShell({
 
       {consentedAt === null && !isDeclineDialogOpen ? (
         <DialogFrame
+          wide
           locale={locale}
           description={t(
             locale,
@@ -2570,12 +2571,14 @@ function DialogFrame({
   description,
   onClose,
   title,
+  wide = false,
 }: {
   locale: SignerLocale;
   children: ReactNode;
   description: string;
   onClose: () => void;
   title: string;
+  wide?: boolean;
 }) {
   // These dialogs open from state, not from a Radix trigger, so on close
   // Radix has nowhere to send focus and it falls to the top of the page.
@@ -2590,7 +2593,11 @@ function DialogFrame({
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
         lang={locale}
-        className="max-h-[calc(100dvh-2rem)] max-w-[600px] overflow-y-auto p-0"
+        className={
+          wide
+            ? "max-h-[calc(100dvh-2rem)] max-w-[min(760px,calc(100%-2rem))] overflow-y-auto p-0 sm:max-w-[min(760px,calc(100%-2rem))]"
+            : "max-h-[calc(100dvh-2rem)] max-w-[600px] overflow-y-auto p-0"
+        }
         onCloseAutoFocus={(event) => {
           if (
             returnFocusTarget instanceof HTMLElement &&
