@@ -4335,7 +4335,8 @@ async function voidSentEnvelopeOnce(
   });
 
   if (emailService && invitedSigners.length > 0) {
-    const branding = await getBranding().catch(() => null);
+    const settings = await getSettings().catch(() => null);
+    const branding = settings === null ? null : buildBranding(settings);
 
     await Promise.all(
       invitedSigners.map(async (signer) => {
