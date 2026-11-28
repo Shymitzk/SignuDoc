@@ -22,6 +22,7 @@ import {
   matchesVerifiedMixedRecipient,
   type VerifiedMixedRecipient,
 } from "./services/mixed-certificate-policy.ts";
+import { fnmtCitizenCrlCoverageCertified } from "./services/fnmt-citizen-identity.ts";
 import { sha256Hex } from "./services/pdf-seal.ts";
 
 import { buildBranding, type Branding } from "./branding.ts";
@@ -2351,6 +2352,9 @@ export async function getSigningPayloadForToken(
   const storageService = createStorageService();
   const disclosure = await readSignerDisclosure(context, database);
   const locale = getSignerLocale(context);
+  const certificateCoverageUnavailable =
+    context.mixedSigning?.policy.version === 4 &&
+    !fnmtCitizenCrlCoverageCertified();
   const configuredMixedAccount =
     context.mixedSigning?.role === "provider"
       ? configuredMixedProvider()
@@ -2457,7 +2461,11 @@ export async function getSigningPayloadForToken(
       ? {
           mixedSignerChoice: {
             certificateSelected: context.mixedCertificateSelected,
+            ...(certificateCoverageUnavailable
+              ? { certificateCoverageUnavailable: true }
+              : {}),
             certificateAvailable:
+              !certificateCoverageUnavailable &&
               Boolean(
                 context.mixedSigning.role === "provider"
                   ? configuredMixedAccount?.pin ===
@@ -2465,7 +2473,8 @@ export async function getSigningPayloadForToken(
                       configuredMixedAccount.userId ===
                         context.mixedSigning.policy.senderUserId
                   : hasMixedCustomerCertificate(context.mixedSigning.policy),
-              ) && Boolean(signingProviderById("autofirma")),
+              ) &&
+              Boolean(signingProviderById("autofirma")),
           },
         }
       : context.mixedSigning?.role === "customer"

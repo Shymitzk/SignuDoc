@@ -929,7 +929,9 @@ test("issued v4 keeps explicit simple choice, DB writer protection and link-only
   const draft = await createDraft();
   const { account, env, providerEmail } = await trustedMixedFixture(draft);
   setEnv({ ...env, MIXED_IDENTITY_ISSUANCE: "off" });
-  const before = await readdir(path.join(storageDir, "outbox")).catch((): string[] => []);
+  const before = await readdir(path.join(storageDir, "outbox")).catch(
+    (): string[] => [],
+  );
   const spanishId = "00000000T";
   const commitment = commitMixedIdentity(
     Buffer.alloc(32, 42),
@@ -973,6 +975,18 @@ test("issued v4 keeps explicit simple choice, DB writer protection and link-only
   );
   const options = { database, storageService };
   const first = await linkFor(draft.riley.id, account);
+  const certificate = (signer: typeof draft.riley) => ({
+    ...submissionFor(signer),
+    mixedSigningMethod: "certificate",
+  });
+  await assert.rejects(
+    startProviderSigning(first, certificate(draft.riley), {
+      ...options,
+      authenticatedAccountFor: async () => account,
+    }),
+    { statusCode: 503, message: /FNMT revocation coverage/ },
+  );
+  assert.deepEqual(await sessionStates(draft.envelopeId), []);
   const simple = (signer: typeof draft.riley) => ({
     ...submissionFor(signer),
     mixedSigningMethod: "simple",
@@ -992,9 +1006,15 @@ test("issued v4 keeps explicit simple choice, DB writer protection and link-only
   const payload = await getSigningPayloadForToken(second, { database });
   assert.equal(payload.state, "ready");
   assert.deepEqual(payload.mixedSignerChoice, {
-    certificateAvailable: true,
+    certificateAvailable: false,
+    certificateCoverageUnavailable: true,
     certificateSelected: false,
   });
+  await assert.rejects(
+    startProviderSigning(second, certificate(draft.casey), options),
+    { statusCode: 503, message: /FNMT revocation coverage/ },
+  );
+  assert.deepEqual(await sessionStates(draft.envelopeId), []);
   assert.ok(payload.providerSignature?.autoFirma);
   assert.ok(!JSON.stringify(payload).includes(commitment));
   await assert.rejects(
@@ -1609,29 +1629,58 @@ for (const choice of [false, true]) {
     testMixedApi(choice));
 }
 
-async function testMixedApi(choice: boolean) {
+test("HTTP v4 issuance after a synthetic successful FNMT preflight", () =>
+  testMixedApi(false, true));
+
+async function testMixedApi(choice: boolean, syntheticV4 = false) {
   const seed = await createDraft();
   const other = await createDraft();
   const { provider, customer, account, env, providerEmail } =
     await trustedMixedFixture(seed);
   setEnv({ ...env, MIXED_SIGNING_V3_ISSUANCE: "off" });
+  const sendRoute = new URL(
+    "../app/api/v1/envelopes/[id]/send/route.ts",
+    import.meta.url,
+  );
+  const v4Variant = "?synthetic-fnmt-preflight";
+  const apiEnvelopes = new URL("./api/envelopes.ts", import.meta.url).href;
+  const coreEnvelopes = new URL("./envelopes.ts", import.meta.url).href;
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (specifier.startsWith("@/"))
-        return nextResolve(
-          new URL(`../${specifier.slice(2)}.ts`, import.meta.url).href,
-          context,
-        );
-      if (/^next\/[a-z-]+$/.test(specifier))
-        return nextResolve(`${specifier}.js`, context);
-      return nextResolve(specifier, context);
+      const target = specifier.startsWith("@/")
+        ? new URL(`../${specifier.slice(2)}.ts`, import.meta.url).href
+        : /^next\/[a-z-]+$/.test(specifier)
+          ? `${specifier}.js`
+          : specifier;
+      if (context.parentURL === coreEnvelopes + v4Variant) {
+        // Only this isolated module graph substitutes successful preflight.
+        // The verifier itself is exercised with signed synthetic CRLs elsewhere.
+        const stub =
+          target === "./services/fnmt-citizen-identity.ts"
+            ? "export const fnmtCitizenCrlCoverageCertified = () => true;"
+            : target === "./services/mixed-certificate-policy.ts"
+              ? 'export const readMixedProviderSpanishId = async () => "00000001R";'
+              : null;
+        if (stub)
+          return nextResolve(
+            `data:text/javascript,${encodeURIComponent(stub)}`,
+            context,
+          );
+      }
+      const result = nextResolve(target, context);
+      if (
+        context.parentURL?.endsWith(v4Variant) &&
+        (result.url === apiEnvelopes || result.url === coreEnvelopes)
+      )
+        return { ...result, url: result.url + v4Variant };
+      return result;
     },
   });
   const keys: string[] = [];
   let server: ReturnType<typeof createServer> | undefined;
   try {
     const create = (await import("../app/api/v1/envelopes/route.ts")).POST;
-    const send = (await import("../app/api/v1/envelopes/[id]/send/route.ts"))
+    let send = (await import("../app/api/v1/envelopes/[id]/send/route.ts"))
       .POST;
     // Real HTTP framing and real Next handlers, without a separate server
     // process sharing fixtures or a real mail/provider endpoint.
@@ -1886,9 +1935,19 @@ async function testMixedApi(choice: boolean) {
       assert.doesNotMatch(await refusal.text(), /00000000T/);
     }
     setEnv({ MIXED_IDENTITY_ISSUANCE: "on" });
-    const unconfigured = await sendRequest(write, verified, v4Idem);
-    assert.equal(unconfigured.status, 503);
-    assert.doesNotMatch(await unconfigured.text(), /00000000T/);
+    const uncertified = await sendRequest(write, verified, v4Idem);
+    assert.equal(uncertified.status, 503);
+    const denial = await uncertified.text();
+    assert.match(denial, /FNMT revocation coverage/);
+    assert.doesNotMatch(denial, /00000000T/);
+    const unchangedV4 = await database.query(
+      "SELECT status, mixed_signing_policy FROM envelopes WHERE id=$1",
+      [draft.id],
+    );
+    assert.deepEqual(unchangedV4.rows[0], {
+      status: "draft",
+      mixed_signing_policy: null,
+    });
     assert.equal(
       (
         await database.query(
@@ -1899,6 +1958,47 @@ async function testMixedApi(choice: boolean) {
       0,
     );
     assert.deepEqual(await invitations(), []);
+    if (syntheticV4) {
+      send = (await import(sendRoute.href + v4Variant)).POST;
+      const issued = await sendRequest(write, verified, v4Idem);
+      assert.equal(issued.status, 200, await issued.clone().text());
+      const snapshot = await issued.json();
+      assert.equal(snapshot.signatureLevel, "mixed");
+      assert.equal(snapshot.status, "sent");
+      assert.deepEqual(
+        snapshot.signers.map((s: { status: string }) => s.status),
+        ["notified", "pending"],
+      );
+      const commitment = commitMixedIdentity(
+        Buffer.from("7".repeat(64), "hex"),
+        { envelopeId: draft.id, signerId: mixedSigning.customerSignerId },
+        "00000000T",
+      );
+      const policy = (
+        await database.query(
+          "SELECT mixed_signing_policy FROM envelopes WHERE id=$1",
+          [draft.id],
+        )
+      ).rows[0].mixed_signing_policy;
+      assert.equal(policy.version, 4);
+      assert.equal(policy.customerIdentityCommitment, commitment);
+      assert.ok(!JSON.stringify(policy).includes("00000000T"));
+      assert.doesNotMatch(
+        JSON.stringify(snapshot),
+        /00000000T|customerIdentityCommitment/,
+      );
+      assert.ok(!JSON.stringify(snapshot).includes(commitment));
+      setEnv({ MIXED_IDENTITY_ISSUANCE: "off" });
+      const replay = await sendRequest(write, verified, v4Idem);
+      assert.equal(replay.status, 200);
+      assert.equal(replay.headers.get("Idempotent-Replayed"), "true");
+      assert.deepEqual(await replay.json(), snapshot);
+      assert.deepEqual(
+        (await invitations()).map((m) => m.to),
+        [[providerEmail]],
+      );
+      return;
+    }
     setEnv({
       MIXED_IDENTITY_ISSUANCE: undefined,
       MIXED_IDENTITY_HMAC_KEY: undefined,
@@ -2041,6 +2141,8 @@ async function testMixedApi(choice: boolean) {
     setEnv({
       ...Object.fromEntries(Object.keys(env).map((key) => [key, undefined])),
       MIXED_SIGNING_V3_ISSUANCE: undefined,
+      MIXED_IDENTITY_ISSUANCE: undefined,
+      MIXED_IDENTITY_HMAC_KEY: undefined,
     });
   }
 }

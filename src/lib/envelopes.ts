@@ -13,6 +13,7 @@ import {
   type MixedSigningPolicy,
 } from "./mixed-signing.ts";
 import { commitMixedIdentity, mixedIdentityKey } from "./mixed-identity.ts";
+import { fnmtCitizenCrlCoverageCertified } from "./services/fnmt-citizen-identity.ts";
 import { readMixedProviderSpanishId } from "./services/mixed-certificate-policy.ts";
 import { assertUnsignedMixedSource } from "./services/pdf-revision.ts";
 import { sha256Hex } from "./services/pdf-seal.ts";
@@ -2725,7 +2726,8 @@ export async function getReviewEnvelopeDataForUser(
       (await readStoredSettings(database))?.signerLanguage ?? "en",
     canSend: !isEmpty && !disabledReason,
     mixedSigningV3IssuanceEnabled: mixedSigningV3IssuanceEnabled(),
-    mixedIdentityIssuanceEnabled: mixedIdentityIssuanceEnabled(),
+    mixedIdentityIssuanceEnabled:
+      mixedIdentityIssuanceEnabled() && fnmtCitizenCrlCoverageCertified(),
     mixedSigningAvailable:
       Boolean(
         permittedMixedAccount?.verified &&
@@ -2914,6 +2916,15 @@ export async function sendDraftEnvelope(
   ) {
     throw new EnvelopeMutationError(
       "Verified-recipient issuance is disabled or unconfigured on this install.",
+      503,
+    );
+  }
+  if (
+    input.mixedSigning?.mode === "verified-recipient" &&
+    !fnmtCitizenCrlCoverageCertified()
+  ) {
+    throw new EnvelopeMutationError(
+      "Verified-recipient issuance is unavailable: FNMT revocation coverage for the recipient cannot be certified.",
       503,
     );
   }

@@ -14,6 +14,15 @@ import type { Certificate } from "./pdf-ltv.ts";
 // Official intermediate: https://www.cert.fnmt.es/certs/ACUSU.crt
 export const FNMT_USUARIOS_SHA256 =
   "601293ca20b09a03295d196256c6953ff9eba811db8e3ce140413c1bffe9a869";
+
+// The FNMT profile documents the URL pattern, not an exhaustive inventory.
+// A valid bundle for the first signer does not prove coverage for an unknown
+// recipient. Do not provide an env override for this missing trust input.
+// See docs/autofirma-mixed.md for what is required to replace this gate.
+export function fnmtCitizenCrlCoverageCertified(): boolean {
+  return false;
+}
+
 const FNMT_CITIZEN = "1.3.6.1.4.1.5734.3.10.1";
 const QCP_N = "0.4.0.194112.1.0";
 const PRINTABLE_STRING = 0x13;

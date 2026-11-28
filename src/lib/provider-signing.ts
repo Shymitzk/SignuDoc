@@ -28,6 +28,7 @@ import {
   verifyMixedRecipientCertificate,
   type VerifiedMixedRecipient,
 } from "./services/mixed-certificate-policy.ts";
+import { fnmtCitizenCrlCoverageCertified } from "./services/fnmt-citizen-identity.ts";
 import { findSignatures, fillSignature } from "./services/pdf-incremental.ts";
 import {
   prepareRevisionZero,
@@ -228,6 +229,15 @@ export async function startProviderSigning(
   }
 
   const locale = context.signer.language ?? (language === "es" ? "es" : "en");
+  if (
+    context.mixedSigning?.policy.version === 4 &&
+    !fnmtCitizenCrlCoverageCertified()
+  ) {
+    throw new SigningMutationError(
+      t(locale, "mixed.fnmtCoverageUnavailable"),
+      503,
+    );
+  }
   if (provider.id === "autofirma" && browserHeaders) {
     if (
       !isAutoFirmaDesktop(

@@ -1554,7 +1554,12 @@ export function SigningLiveShell({
               ) : null}
               {!certificateLinked ? (
                 <p className="text-(--secondary)">
-                  {t(locale, "mixed.certificateUnavailable")}
+                  {t(
+                    locale,
+                    record.mixedSignerChoice?.certificateCoverageUnavailable
+                      ? "mixed.fnmtCoverageUnavailable"
+                      : "mixed.certificateUnavailable",
+                  )}
                 </p>
               ) : null}
             </fieldset>

@@ -335,6 +335,8 @@ export const en = {
   "mixed.certificate": "Digital certificate with AutoFirma",
   "mixed.certificateUnavailable":
     "AutoFirma requires a linked, supported certificate. Ask the sender to verify its public fingerprint before sending a new envelope.",
+  "mixed.fnmtCoverageUnavailable":
+    "AutoFirma is unavailable for this envelope because FNMT revocation coverage cannot be verified. Contact the sender.",
   "mixed.certificateLocked":
     "You chose AutoFirma. Retry with your linked certificate or contact the sender. The envelope cannot switch this turn to simple signing.",
   "mixed.chooseAvailable": "Select an available signing method explicitly.",
@@ -887,6 +889,8 @@ export const es: Partial<Record<SignerMessageKey, Message>> = {
   "mixed.certificate": "Certificado digital con AutoFirma",
   "mixed.certificateUnavailable":
     "AutoFirma requiere un certificado vinculado y admitido. Pide al remitente que verifique su huella pública antes de enviar un sobre nuevo.",
+  "mixed.fnmtCoverageUnavailable":
+    "AutoFirma no está disponible para este sobre porque no se puede verificar la cobertura de revocación de FNMT. Contacta con el remitente.",
   "mixed.certificateLocked":
     "Has elegido AutoFirma. Reintenta con tu certificado vinculado o contacta con el remitente. No puedes cambiar este turno a firma simple.",
   "mixed.chooseAvailable":
