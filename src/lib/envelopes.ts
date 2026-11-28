@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import {
   allowMixedSigningWrites,
   configuredMixedProvider,
+  hasMixedCustomerCertificate,
+  mixedSigningHasChoice,
   matchesMixedProviderIdentity,
   matchesMixedSigningParties,
   normalizeMixedProviderIdentity,
@@ -10,6 +12,8 @@ import {
   type MixedSigningOptIn,
   type MixedSigningPolicy,
 } from "./mixed-signing.ts";
+import { commitMixedIdentity, mixedIdentityKey } from "./mixed-identity.ts";
+import { readMixedProviderSpanishId } from "./services/mixed-certificate-policy.ts";
 import { assertUnsignedMixedSource } from "./services/pdf-revision.ts";
 import { sha256Hex } from "./services/pdf-seal.ts";
 
@@ -411,6 +415,7 @@ export type ReviewEnvelopeData = {
   signingProvider: { name: string; advancedOnly?: boolean } | null;
   mixedSigningAvailable?: boolean;
   mixedSigningV3IssuanceEnabled: boolean;
+  mixedIdentityIssuanceEnabled: boolean;
   copyRecipients: readonly CopyRecipientRecord[];
   disabledReason: string | null;
   envelopeId: string;
@@ -2406,7 +2411,7 @@ export async function getEnvelopeDetailDataForUser(
     part11: Boolean(envelope.part11),
     mixedSigning,
     signatureTypeLabel:
-      mixedEvidence?.version === 3
+      mixedEvidence?.version === 3 || mixedEvidence?.version === 4
         ? "Mixed signatures: each signer chooses how to sign"
         : mixedSigning
           ? "Mixed signatures: first signer uses AutoFirma; second signer chooses how to sign"
@@ -2667,6 +2672,12 @@ function mixedSigningV3IssuanceEnabled(): boolean {
   return process.env.MIXED_SIGNING_V3_ISSUANCE === "on";
 }
 
+function mixedIdentityIssuanceEnabled(): boolean {
+  return (
+    process.env.MIXED_IDENTITY_ISSUANCE === "on" && Boolean(mixedIdentityKey())
+  );
+}
+
 export async function getReviewEnvelopeDataForUser(
   userId: string,
   envelopeId: string,
@@ -2714,6 +2725,7 @@ export async function getReviewEnvelopeDataForUser(
       (await readStoredSettings(database))?.signerLanguage ?? "en",
     canSend: !isEmpty && !disabledReason,
     mixedSigningV3IssuanceEnabled: mixedSigningV3IssuanceEnabled(),
+    mixedIdentityIssuanceEnabled: mixedIdentityIssuanceEnabled(),
     mixedSigningAvailable:
       Boolean(
         permittedMixedAccount?.verified &&
@@ -2896,6 +2908,16 @@ export async function sendDraftEnvelope(
     );
   }
 
+  if (
+    input.mixedSigning?.mode === "verified-recipient" &&
+    !mixedIdentityIssuanceEnabled()
+  ) {
+    throw new EnvelopeMutationError(
+      "Verified-recipient issuance is disabled or unconfigured on this install.",
+      503,
+    );
+  }
+
   const checkedParties = await readDraftParties(envelopeId, database);
   const { fields, signers } = checkedParties;
   const defaultLanguage =
@@ -3012,14 +3034,39 @@ export async function sendDraftEnvelope(
       );
     }
     const identity = normalizeMixedProviderIdentity(account);
-    const { mode, ...parties } = optIn.data;
+    const { mode, customerIdentity, ...parties } = optIn.data;
+    let customerIdentityCommitment: string | undefined;
+    if (customerIdentity) {
+      const key = mixedIdentityKey();
+      const providerId = await readMixedProviderSpanishId(pin).catch(
+        () => null,
+      );
+      if (!key || !providerId) {
+        throw new EnvelopeMutationError(
+          "The verified-recipient certificate profile is not ready on this install.",
+          503,
+        );
+      }
+      if (providerId === customerIdentity.spanishId) {
+        throw new EnvelopeMutationError(
+          "The verified recipient must be a different person from the first signer.",
+          400,
+        );
+      }
+      customerIdentityCommitment = commitMixedIdentity(
+        key,
+        { envelopeId, signerId: parties.customerSignerId },
+        customerIdentity.spanishId,
+      );
+    }
     mixedPolicy = {
       ...parties,
       senderUserId: userId,
       providerCertificateSha256: pin,
       providerAccountEmail: identity.email,
       providerAccountName: identity.name,
-      version: mode ? 3 : 2,
+      ...(customerIdentityCommitment ? { customerIdentityCommitment } : {}),
+      version: mode === "verified-recipient" ? 4 : mode ? 3 : 2,
     };
   }
 
@@ -3204,7 +3251,7 @@ export async function sendDraftEnvelope(
     );
   }
 
-  if (mixedPolicy?.version === 3) {
+  if (mixedSigningHasChoice(mixedPolicy ?? undefined)) {
     const { body } = await storageService.getObject(envelope.sourcePdfKey);
     try {
       if (sha256Hex(body) !== envelope.sourcePdfHash) throw new Error();
@@ -3452,9 +3499,8 @@ export async function sendDraftEnvelope(
                     version: mixedPolicy.version,
                     providerSignerId: mixedPolicy.providerSignerId,
                     customerSignerId: mixedPolicy.customerSignerId,
-                    customerCertificateAvailable: Boolean(
-                      mixedPolicy.customerCertificateSha256,
-                    ),
+                    customerCertificateAvailable:
+                      hasMixedCustomerCertificate(mixedPolicy),
                   },
                 }
               : {}),

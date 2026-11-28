@@ -3,6 +3,8 @@ import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import {
   allowMixedSigningWrites,
+  hasMixedCustomerCertificate,
+  mixedSigningHasChoice,
   configuredMixedProvider,
   matchesMixedProviderIdentity,
   matchesMixedSigningParties,
@@ -16,6 +18,10 @@ import {
   prepareRevisionZero,
   prepareSimpleSignerRevision,
 } from "./services/pdf-revision.ts";
+import {
+  matchesVerifiedMixedRecipient,
+  type VerifiedMixedRecipient,
+} from "./services/mixed-certificate-policy.ts";
 import { sha256Hex } from "./services/pdf-seal.ts";
 
 import { buildBranding, type Branding } from "./branding.ts";
@@ -281,7 +287,7 @@ export type ProviderSignatureEvidence = {
   certificateSha256?: string;
   certificateIssuer: string;
   certificateSerialNumber: string;
-  certificateSubject: string;
+  certificateSubject?: string;
   /** Unix seconds. */
   certificateValidTo: number;
   level: "advanced" | "qualified";
@@ -298,6 +304,8 @@ export type ProviderSignatureEvidence = {
  * PDF of its own. See provider-signing.ts.
  */
 export type ProviderSignatureCompletion = {
+  // Internal proof from the checked CMS callback; never accepted from HTTP or written to audit.
+  verifiedRecipient?: VerifiedMixedRecipient;
   providerId?: string;
   /** The revision this one was added to, as it was when the signer began. */
   baseSha256: string | null;
@@ -1305,7 +1313,7 @@ function applyCurrentSignerDecline(
 }
 
 async function sendCompletionEmails(input: {
-  attachments: {
+  attachments?: {
     recipientCertificate: Uint8Array;
     signedPdf: Uint8Array;
   };
@@ -1320,19 +1328,21 @@ async function sendCompletionEmails(input: {
   const fileNameStem =
     sanitizeFileNameSegment(input.envelopeTitle) ||
     `envelope-${input.envelopeId}`;
-  const attachments: EmailAttachment[] = [
-    {
-      content: input.attachments.signedPdf,
-      contentType: "application/pdf",
-      filename: `${fileNameStem} - signed.pdf`,
-    },
-    {
-      content: input.attachments.recipientCertificate,
-      contentType: "application/pdf",
-      filename: `${fileNameStem} - certificate.pdf`,
-    },
-  ];
-  const attach = fitsAsAttachments(attachments);
+  const attachments: EmailAttachment[] = input.attachments
+    ? [
+        {
+          content: input.attachments.signedPdf,
+          contentType: "application/pdf",
+          filename: `${fileNameStem} - signed.pdf`,
+        },
+        {
+          content: input.attachments.recipientCertificate,
+          contentType: "application/pdf",
+          filename: `${fileNameStem} - certificate.pdf`,
+        },
+      ]
+    : [];
+  const attach = attachments.length > 0 && fitsAsAttachments(attachments);
   const senderName = normalizeSenderName(input.sender);
   const issuedAt = Math.floor(Date.now() / 1000);
   const settings = await getSettings();
@@ -2442,7 +2452,8 @@ export async function getSigningPayloadForToken(
             ),
           }
         : null,
-    ...(context.mixedSigning?.policy.version === 3
+    ...(context.mixedSigning &&
+    mixedSigningHasChoice(context.mixedSigning.policy)
       ? {
           mixedSignerChoice: {
             certificateSelected: context.mixedCertificateSelected,
@@ -2453,7 +2464,7 @@ export async function getSigningPayloadForToken(
                       context.mixedSigning.policy.providerCertificateSha256 &&
                       configuredMixedAccount.userId ===
                         context.mixedSigning.policy.senderUserId
-                  : context.mixedSigning.policy.customerCertificateSha256,
+                  : hasMixedCustomerCertificate(context.mixedSigning.policy),
               ) && Boolean(signingProviderById("autofirma")),
           },
         }
@@ -2470,7 +2481,7 @@ export async function getSigningPayloadForToken(
       (context.envelope.signatureLevel === "advanced" ||
         context.envelope.signatureLevel === "qualified") &&
       (context.mixedSigning?.role !== "customer" ||
-        context.mixedSigning.policy.customerCertificateSha256)
+        hasMixedCustomerCertificate(context.mixedSigning.policy))
         ? {
             ...(context.envelope.signatureProvider === "autofirma"
               ? { autoFirma: true }
@@ -2704,7 +2715,7 @@ export async function assertMixedFirstSignerAccount(
   const configured = configuredMixedProvider(env);
   const refused = () =>
     new SigningMutationError(
-      policy.version === 3
+      mixedSigningHasChoice(policy)
         ? t(getSignerLocale(context), "mixed.accountRequired")
         : "Inicia sesión con la cuenta autorizada antes de firmar con AutoFirma.",
       403,
@@ -2743,12 +2754,15 @@ function mixedMethodFor(
   context: SigningContext,
   requested: MixedSigningMethod | undefined,
 ): MixedSigningMethod | null {
-  if (context.mixedSigning?.policy.version === 3) {
+  if (
+    context.mixedSigning &&
+    mixedSigningHasChoice(context.mixedSigning.policy)
+  ) {
     if (
       !requested ||
       (requested === "certificate" &&
         context.mixedSigning.role === "customer" &&
-        !context.mixedSigning.policy.customerCertificateSha256)
+        !hasMixedCustomerCertificate(context.mixedSigning.policy))
     ) {
       throw new SigningMutationError(
         t(getSignerLocale(context), "mixed.chooseAvailable"),
@@ -2776,7 +2790,7 @@ function mixedMethodFor(
     if (
       !requested ||
       (requested === "certificate" &&
-        !context.mixedSigning.policy.customerCertificateSha256)
+        !hasMixedCustomerCertificate(context.mixedSigning.policy))
     ) {
       throw new SigningMutationError(
         "Elige expresamente un método de firma disponible.",
@@ -2844,7 +2858,7 @@ export async function lockMixedSigningBase(
   });
   if (
     method === "simple" &&
-    current.mixedSigning?.policy.version === 3 &&
+    mixedSigningHasChoice(current.mixedSigning?.policy) &&
     current.mixedCertificateSelected
   ) {
     throw new SigningMutationError(
@@ -3210,7 +3224,8 @@ async function submitSigningOnce(
   const mixedMethod = mixedMethodFor(context, parsedInput.mixedSigningMethod);
   const mixedAccount =
     providerAccount ??
-    (context.mixedSigning?.policy.version === 3 &&
+    (context.mixedSigning &&
+    mixedSigningHasChoice(context.mixedSigning.policy) &&
     context.mixedSigning.role === "provider"
       ? ((await authenticatedAccountFor?.()) ?? null)
       : null);
@@ -3273,7 +3288,10 @@ async function submitSigningOnce(
     );
   }
 
-  if (context.mixedSigning?.policy.version === 3 && mixedMethod === "simple") {
+  if (
+    mixedSigningHasChoice(context.mixedSigning?.policy) &&
+    mixedMethod === "simple"
+  ) {
     await assertMixedFirstSignerAccount(context, mixedAccount, database, env);
   }
 
@@ -3284,11 +3302,30 @@ async function submitSigningOnce(
       role === "provider"
         ? policy.providerCertificateSha256
         : policy.customerCertificateSha256;
+    const evidenceFingerprint = providerSignature.evidence.certificateSha256;
+    const commitment =
+      role === "customer" && policy.version === 4
+        ? policy.customerIdentityCommitment
+        : undefined;
+    const validBinding = commitment
+      ? Boolean(
+          evidenceFingerprint &&
+          evidenceFingerprint !== policy.providerCertificateSha256 &&
+          matchesVerifiedMixedRecipient(
+            providerSignature.verifiedRecipient,
+            {
+              envelopeId: context.envelope.id,
+              signerId: policy.customerSignerId,
+            },
+            commitment,
+            evidenceFingerprint,
+          ),
+        )
+      : Boolean(expected && evidenceFingerprint === expected);
     if (
-      !expected ||
+      !validBinding ||
       providerSignature.providerId !== "autofirma" ||
       providerSignature.evidence.level !== "advanced" ||
-      providerSignature.evidence.certificateSha256 !== expected ||
       providerSignature.baseSha256 !==
         (context.envelope.revisionSha256 ?? null) ||
       sha256Hex(providerSignature.revision.bytes) !==
@@ -3414,7 +3451,8 @@ async function submitSigningOnce(
 
     if (!isLastSignature) {
       const sealFirst =
-        context.mixedSigning?.policy.version === 3 && mixedMethod === "simple"
+        mixedSigningHasChoice(context.mixedSigning?.policy) &&
+        mixedMethod === "simple"
           ? await loadIncrementalInstallSealer()
           : null;
       // The deadline the next signer is given. The sender can move it while
@@ -3909,7 +3947,7 @@ async function submitSigningOnce(
           // retention sweep to find once the second revision replaces it.
           if (
             replacedRevisionKey &&
-            context.mixedSigning?.policy.version === 3
+            mixedSigningHasChoice(context.mixedSigning?.policy)
           ) {
             await queueFileDeletions(
               context.envelope.id,
@@ -4051,7 +4089,10 @@ async function submitSigningOnce(
         return artifacts;
       }, database);
       signingStatePersisted = true;
-      if (replacedRevisionKey && context.mixedSigning?.policy.version === 3) {
+      if (
+        replacedRevisionKey &&
+        mixedSigningHasChoice(context.mixedSigning?.policy)
+      ) {
         await deletePendingFile(replacedRevisionKey, database, storageService);
       } else {
         await deleteReplacedRevision(replacedRevisionKey, storageService);
@@ -4094,10 +4135,14 @@ async function submitSigningOnce(
 
     try {
       await sendCompletionEmails({
-        attachments: {
-          recipientCertificate: finalArtifacts.recipientCertificate.body,
-          signedPdf: finalArtifacts.signedPdf.body,
-        },
+        ...(context.mixedSigning?.policy.version === 4
+          ? {}
+          : {
+              attachments: {
+                recipientCertificate: finalArtifacts.recipientCertificate.body,
+                signedPdf: finalArtifacts.signedPdf.body,
+              },
+            }),
         copyRecipients,
         database,
         emailService,

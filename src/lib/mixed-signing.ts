@@ -3,6 +3,7 @@ import { z } from "zod";
 import { signingStepOf } from "./signing-steps.ts";
 import { queryOne, type DbExecutor } from "./db/connection.ts";
 import { autoFirmaCertificateFingerprint } from "./autofirma.ts";
+import { isSpanishIdentity } from "./spanish-identity.ts";
 import type { EnvSource } from "./utils/env.ts";
 
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
@@ -15,17 +16,44 @@ const mixedPartiesSchema = z.strictObject({
   customerCertificateSha256: fingerprint.optional(),
 });
 
-export const mixedSigningOptInSchema = mixedPartiesSchema.extend({
-  mode: z.literal("each-signer-chooses").optional(),
-});
+export const mixedSigningOptInSchema = mixedPartiesSchema
+  .extend({
+    mode: z.enum(["each-signer-chooses", "verified-recipient"]).optional(),
+    customerIdentity: z
+      .strictObject({
+        spanishId: z
+          .string()
+          .refine(isSpanishIdentity, "Invalid DNI/NIE format or checksum."),
+        verifiedBySender: z.literal(true),
+      })
+      .optional(),
+  })
+  .refine(
+    (value) =>
+      value.mode === "verified-recipient"
+        ? Boolean(value.customerIdentity) && !value.customerCertificateSha256
+        : !value.customerIdentity,
+    {
+      message:
+        "Use a verified DNI/NIE only in verified-recipient mode, without a fingerprint.",
+    },
+  );
 
-const mixedSigningPolicySchema = mixedPartiesSchema.extend({
-  version: z.union([z.literal(2), z.literal(3)]),
-  senderUserId: accountId,
-  providerAccountEmail: z.email(),
-  providerAccountName: z.string().min(1),
-  providerCertificateSha256: fingerprint,
-});
+const mixedSigningPolicySchema = mixedPartiesSchema
+  .extend({
+    version: z.union([z.literal(2), z.literal(3), z.literal(4)]),
+    customerIdentityCommitment: fingerprint.optional(),
+    senderUserId: accountId,
+    providerAccountEmail: z.email(),
+    providerAccountName: z.string().min(1),
+    providerCertificateSha256: fingerprint,
+  })
+  .refine((value) =>
+    value.version === 4
+      ? Boolean(value.customerIdentityCommitment) &&
+        !value.customerCertificateSha256
+      : !value.customerIdentityCommitment,
+  );
 
 export type MixedSigningOptIn = z.infer<typeof mixedSigningOptInSchema>;
 export type MixedSigningPolicy = z.infer<typeof mixedSigningPolicySchema>;
@@ -70,7 +98,10 @@ export function matchesMixedProviderIdentity(
   return Boolean(a.name && a.email === b.email && a.name === b.name);
 }
 
-export async function allowMixedSigningWrites(tx: DbExecutor, version: 2 | 3) {
+export async function allowMixedSigningWrites(
+  tx: DbExecutor,
+  version: 2 | 3 | 4,
+) {
   await tx.query(
     `SELECT set_config('signudoc.mixed_signing_writer', $1, true)`,
     [String(version)],
@@ -79,6 +110,18 @@ export async function allowMixedSigningWrites(tx: DbExecutor, version: 2 | 3) {
 
 export function parseMixedSigningPolicy(value: unknown) {
   return mixedSigningPolicySchema.safeParse(value);
+}
+
+export function mixedSigningHasChoice(policy?: MixedSigningPolicy): boolean {
+  return policy?.version === 3 || policy?.version === 4;
+}
+
+export function hasMixedCustomerCertificate(
+  policy: MixedSigningPolicy,
+): boolean {
+  return Boolean(
+    policy.customerCertificateSha256 || policy.customerIdentityCommitment,
+  );
 }
 
 type Party = Parameters<typeof signingStepOf>[0] & {

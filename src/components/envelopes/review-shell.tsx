@@ -1,5 +1,7 @@
 "use client";
 
+import { isSpanishIdentity } from "@/lib/spanish-identity";
+
 import {
   SIGNER_LANGUAGES,
   LANGUAGE_NAMES,
@@ -107,9 +109,12 @@ export function ReviewShell({
   const [reminderDays, setReminderDays] = useState<number | null>(
     DEFAULT_ENVELOPE_REMINDER_DAYS,
   );
-  type SignatureMode = SignatureLevel | "mixed-required" | "mixed-choice";
+  type SignatureMode =
+    SignatureLevel | "mixed-required" | "mixed-choice" | "mixed-verified";
   const [signatureMode, setSignatureMode] = useState<SignatureMode>("simple");
-  const eachSignerChooses = signatureMode === "mixed-choice";
+  const verifiedRecipient = signatureMode === "mixed-verified";
+  const eachSignerChooses =
+    verifiedRecipient || signatureMode === "mixed-choice";
   const mixedSigning = eachSignerChooses || signatureMode === "mixed-required";
   const signatureLevel = mixedSigning ? "simple" : signatureMode;
   const mixedSummary = eachSignerChooses
@@ -117,6 +122,8 @@ export function ReviewShell({
     : "review.mixedRequiredSummary";
   const mixedLocale = language || record?.defaultLanguage || "en";
   const [customerFingerprint, setCustomerFingerprint] = useState("");
+  const [spanishId, setSpanishId] = useState("");
+  const [verifiedBySender, setVerifiedBySender] = useState(false);
   const [isConfirmationOpen, setIsConfirmationOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [sendPhase, setSendPhase] = useState<SendPhase>("idle");
@@ -170,12 +177,18 @@ export function ReviewShell({
           ...(record?.mixedSigningAvailable && mixedSigning
             ? {
                 mixedSigning: {
-                  ...(eachSignerChooses ? { mode: "each-signer-chooses" } : {}),
+                  ...(verifiedRecipient
+                    ? { mode: "verified-recipient" }
+                    : eachSignerChooses
+                      ? { mode: "each-signer-chooses" }
+                      : {}),
                   providerSignerId: mixedParties?.[0]?.id,
                   customerSignerId: mixedParties?.[1]?.id,
-                  ...(customerFingerprint
-                    ? { customerCertificateSha256: customerFingerprint }
-                    : {}),
+                  ...(verifiedRecipient
+                    ? { customerIdentity: { spanishId, verifiedBySender } }
+                    : customerFingerprint
+                      ? { customerCertificateSha256: customerFingerprint }
+                      : {}),
                 },
               }
             : record?.signingProvider
@@ -203,6 +216,8 @@ export function ReviewShell({
         payload?.notifiedSignerName?.trim() || firstSigner?.name || "Signer 1";
       const redirectPath = payload?.redirectPath || `/envelopes/${envelopeId}`;
 
+      setSpanishId("");
+      setVerifiedBySender(false);
       setIsConfirmationOpen(false);
       setNotice(buildSuccessMessage(notifiedSignerName));
       setSendPhase("idle");
@@ -277,6 +292,7 @@ export function ReviewShell({
     : null;
   const invalidCustomerFingerprint =
     mixedSigning &&
+    !verifiedRecipient &&
     customerFingerprint !== "" &&
     !/^[a-f0-9]{64}$/.test(customerFingerprint);
   const firstStep = firstSigner ? stepOf(firstSigner) : 1;
@@ -294,7 +310,8 @@ export function ReviewShell({
   const canSend =
     Boolean(record.canSend) &&
     !providerLevelBlocked &&
-    !invalidCustomerFingerprint;
+    !invalidCustomerFingerprint &&
+    (!verifiedRecipient || (isSpanishIdentity(spanishId) && verifiedBySender));
 
   return (
     <div className="space-y-5">
@@ -529,24 +546,61 @@ export function ReviewShell({
                     },
                   )}
                 </p>
-                <label className="grid gap-1 text-sm">
-                  {t(mixedLocale, "review.mixedFingerprint")}
-                  <input
-                    type="text"
-                    className="field-input font-mono"
-                    value={customerFingerprint}
-                    aria-invalid={invalidCustomerFingerprint}
-                    autoComplete="off"
-                    spellCheck={false}
-                    disabled={sendPhase === "sending" || Boolean(notice)}
-                    onChange={(event) =>
-                      setCustomerFingerprint(event.target.value)
-                    }
-                  />
-                </label>
-                <p className="text-sm">
-                  {t(mixedLocale, "review.mixedFingerprintHelp")}
-                </p>
+                {verifiedRecipient ? (
+                  <>
+                    <label className="grid gap-1 text-sm">
+                      {t(mixedLocale, "review.mixedIdentityLabel")}
+                      <input
+                        type="password"
+                        className="field-input font-mono"
+                        autoComplete="off"
+                        spellCheck={false}
+                        maxLength={9}
+                        value={spanishId}
+                        disabled={sendPhase === "sending" || Boolean(notice)}
+                        onChange={(event) => {
+                          setSpanishId(event.target.value);
+                          setVerifiedBySender(false);
+                        }}
+                      />
+                    </label>
+                    <p className="text-sm">
+                      {t(mixedLocale, "review.mixedIdentityHelp")}
+                    </p>
+                    <label className="flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={verifiedBySender}
+                        disabled={sendPhase === "sending" || Boolean(notice)}
+                        onChange={(event) =>
+                          setVerifiedBySender(event.target.checked)
+                        }
+                      />
+                      {t(mixedLocale, "review.mixedIdentityAttest")}
+                    </label>
+                  </>
+                ) : (
+                  <>
+                    <label className="grid gap-1 text-sm">
+                      {t(mixedLocale, "review.mixedFingerprint")}
+                      <input
+                        type="text"
+                        className="field-input font-mono"
+                        value={customerFingerprint}
+                        aria-invalid={invalidCustomerFingerprint}
+                        autoComplete="off"
+                        spellCheck={false}
+                        disabled={sendPhase === "sending" || Boolean(notice)}
+                        onChange={(event) =>
+                          setCustomerFingerprint(event.target.value)
+                        }
+                      />
+                    </label>
+                    <p className="text-sm">
+                      {t(mixedLocale, "review.mixedFingerprintHelp")}
+                    </p>
+                  </>
+                )}
               </div>
             ) : null}
 
@@ -559,9 +613,11 @@ export function ReviewShell({
                   <select
                     className="field-input"
                     disabled={sendPhase === "sending" || Boolean(notice)}
-                    onChange={(event) =>
-                      setSignatureMode(event.target.value as SignatureMode)
-                    }
+                    onChange={(event) => {
+                      setSpanishId("");
+                      setVerifiedBySender(false);
+                      setSignatureMode(event.target.value as SignatureMode);
+                    }}
                     value={signatureMode}
                   >
                     {(["simple", "advanced", "qualified"] as const)
@@ -587,6 +643,11 @@ export function ReviewShell({
                         <option lang={mixedLocale} value="mixed-required">
                           {t(mixedLocale, "review.mixedRequired")}
                         </option>
+                        {record.mixedIdentityIssuanceEnabled ? (
+                          <option lang={mixedLocale} value="mixed-verified">
+                            {t(mixedLocale, "review.mixedIdentityOption")}
+                          </option>
+                        ) : null}
                         {record.mixedSigningV3IssuanceEnabled ? (
                           <option lang={mixedLocale} value="mixed-choice">
                             {t(mixedLocale, "review.mixedOptIn")}

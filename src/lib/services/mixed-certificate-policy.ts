@@ -1,9 +1,19 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
+import {
+  matchesMixedIdentity,
+  mixedIdentityKey,
+  type IdentityScope,
+} from "../mixed-identity.ts";
+import {
+  FNMT_USUARIOS_SHA256,
+  readFnmtCitizenIdentity,
+} from "./fnmt-citizen-identity.ts";
 import { readEnv, type EnvSource } from "../utils/env.ts";
 import {
   children,
@@ -168,6 +178,15 @@ function assertCrlScope(
   }
 }
 
+function hasCrlDistributionPoint({
+  der,
+  idp,
+}: ReturnType<typeof readCurrentCrl>) {
+  if (!idp) return false;
+  const point = readTlv(der, idp.contentStart, idp.end);
+  return children(der, point).some((field) => field.tag === contextTag(0));
+}
+
 function issuedBy(target: Certificate, issuer: Certificate): boolean {
   return (
     target.issuerName.equals(issuer.subjectName) &&
@@ -234,7 +253,10 @@ function verifyWithOpenSsl(executable: string, args: string[], leaf: string) {
   });
 }
 
-async function loadMixedCertificateConfiguration(env: EnvSource) {
+async function loadMixedCertificateConfiguration(
+  env: EnvSource,
+  identity = false,
+) {
   const executable = localPath(readEnv(env, "MIXED_CERTIFICATE_OPENSSL_PATH"));
   const rootsPath = localPath(
     readEnv(env, "MIXED_CERTIFICATE_TRUST_ROOTS_PATH"),
@@ -243,7 +265,12 @@ async function loadMixedCertificateConfiguration(env: EnvSource) {
     env,
     "MIXED_CERTIFICATE_INTERMEDIATES_PATH",
   );
-  const crlsPath = localPath(readEnv(env, "MIXED_CERTIFICATE_CRLS_PATH"));
+  const crlsPath = localPath(
+    readEnv(
+      env,
+      identity ? "MIXED_IDENTITY_CRLS_PATH" : "MIXED_CERTIFICATE_CRLS_PATH",
+    ),
+  );
   const [roots, intermediates, crls] = await Promise.all([
     readPemBundle(rootsPath, "CERTIFICATE"),
     intermediatesPath
@@ -266,14 +293,24 @@ async function loadMixedCertificateConfiguration(env: EnvSource) {
         issuedBy(intermediate, root),
     );
   }
+  if (identity)
+    requireValid(intermediate?.fingerprint === FNMT_USUARIOS_SHA256);
   const now = Date.now();
   const lists = crls.map((der) => readCurrentCrl(der, now));
   const issuers = intermediate ? [root, intermediate] : [root];
-  requireValid(lists.length === issuers.length);
+  requireValid(
+    identity
+      ? lists.every((list) =>
+          issuers.some((issuer) => list.issuer.equals(issuer.subjectName)),
+        )
+      : lists.length === issuers.length,
+  );
   for (const issuer of issuers) {
     requireValid(
-      lists.filter((list) => list.issuer.equals(issuer.subjectName)).length ===
-        1,
+      identity
+        ? lists.some((list) => list.issuer.equals(issuer.subjectName))
+        : lists.filter((list) => list.issuer.equals(issuer.subjectName))
+            .length === 1,
     );
   }
   return { executable, root, intermediate, lists, now };
@@ -281,8 +318,12 @@ async function loadMixedCertificateConfiguration(env: EnvSource) {
 
 /** Checks operator-supplied prerequisites before the certificate choice is fixed.
  * Leaf identity, chain and revocation are still verified on return. */
-export async function assertMixedCertificateConfiguration(env: EnvSource) {
-  await loadMixedCertificateConfiguration(env);
+export async function assertMixedCertificateConfiguration(
+  env: EnvSource,
+  identity = false,
+) {
+  if (identity) requireValid(mixedIdentityKey(env));
+  await loadMixedCertificateConfiguration(env, identity);
 }
 
 /**
@@ -297,22 +338,114 @@ export async function assertMixedCertificateConfiguration(env: EnvSource) {
  * distribution point. No system anchors, CMS-supplied issuers, network
  * lookups, or LTV evidence are used.
  */
+type PinBinding = { certificateSha256: string; identityProfile?: boolean };
+type RecipientBinding = {
+  scope: IdentityScope;
+  commitment: string;
+  excludedFingerprint: string;
+};
+type CertificateBinding = PinBinding | RecipientBinding;
+
+// The proof is in-memory only, bound to the validated CMS leaf and policy.
+// A JSON payload or a future caller constructing completion metadata cannot
+// make one just by knowing the persisted commitment.
+declare const recipientProofBrand: unique symbol;
+export type VerifiedMixedRecipient = { readonly [recipientProofBrand]: true };
+const verifiedRecipients = new WeakMap<
+  VerifiedMixedRecipient,
+  {
+    scope: IdentityScope;
+    commitment: string;
+    fingerprint: string;
+  }
+>();
+
+export async function verifyMixedRecipientCertificate(
+  certificate: Certificate,
+  expected: RecipientBinding,
+  env: EnvSource = process.env,
+): Promise<VerifiedMixedRecipient> {
+  await validateMixedCertificate(certificate, expected, env);
+  const proof = Object.freeze({}) as VerifiedMixedRecipient;
+  verifiedRecipients.set(proof, {
+    scope: { ...expected.scope },
+    commitment: expected.commitment,
+    fingerprint: createHash("sha256").update(certificate.der).digest("hex"),
+  });
+  return proof;
+}
+
+export function matchesVerifiedMixedRecipient(
+  proof: VerifiedMixedRecipient | undefined,
+  scope: IdentityScope,
+  commitment: string,
+  fingerprint: string,
+): boolean {
+  const verified = proof && verifiedRecipients.get(proof);
+  return Boolean(
+    verified &&
+    verified.scope.envelopeId === scope.envelopeId &&
+    verified.scope.signerId === scope.signerId &&
+    verified.commitment === commitment &&
+    verified.fingerprint === fingerprint,
+  );
+}
+
 export async function assertMixedCustomerCertificate(
   certificate: Certificate,
-  expected: { certificateSha256: string },
+  expected: PinBinding,
   env: EnvSource = process.env,
 ): Promise<void> {
+  await validateMixedCertificate(certificate, expected, env);
+}
+
+// At issuance, compare the independently configured first signer's actual
+// subject ID too, so even a rollover certificate of that person is excluded.
+export async function readMixedProviderSpanishId(
+  pin: string,
+  env: EnvSource = process.env,
+): Promise<string> {
   try {
-    const pin = expected.certificateSha256;
-    requireValid(
-      typeof pin === "string" && pin.length === 64 && /^[a-f\d]+$/i.test(pin),
+    const path = localPath(readEnv(env, "MIXED_IDENTITY_PROVIDER_CERT_PATH"));
+    const [der, ...rest] = await readPemBundle(path, "CERTIFICATE");
+    requireValid(der && !rest.length);
+    const identity = await validateMixedCertificate(
+      parseCertificate(der),
+      { certificateSha256: pin, identityProfile: true },
+      env,
     );
+    requireValid(identity);
+    return identity;
+  } catch {
+    throw new MixedCertificatePolicyError();
+  }
+}
+
+async function validateMixedCertificate(
+  certificate: Certificate,
+  expected: CertificateBinding,
+  env: EnvSource,
+): Promise<string | null> {
+  try {
+    const identityProfile =
+      "commitment" in expected || expected.identityProfile === true;
     const leaf = parseCertificate(certificate.der);
-    requireValid(leaf.fingerprint === pin.toLowerCase() && !isSelfSigned(leaf));
+    requireValid(!isSelfSigned(leaf));
+    if ("certificateSha256" in expected) {
+      const pin = expected.certificateSha256;
+      requireValid(
+        typeof pin === "string" &&
+          pin.length === 64 &&
+          /^[a-f\d]+$/i.test(pin) &&
+          leaf.fingerprint === pin.toLowerCase(),
+      );
+    } else {
+      requireValid(leaf.fingerprint !== expected.excludedFingerprint);
+    }
     assertCertificateUse(leaf, false);
 
     const { executable, root, intermediate, lists, now } =
-      await loadMixedCertificateConfiguration(env);
+      await loadMixedCertificateConfiguration(env, identityProfile);
     if (intermediate) requireValid(!issuedBy(leaf, root));
     requireValid(issuedBy(leaf, intermediate ?? root));
     const targets = intermediate
@@ -337,9 +470,20 @@ export async function assertMixedCustomerCertificate(
       // but -crl_check checks only the supplied target, never the trust anchor.
       // OpenSSL also enforces the signed CRL issuer, scope and distribution point.
       for (const { target, issuer } of targets) {
-        const matches = lists.filter((list) =>
-          list.issuer.equals(issuer.subjectName),
-        );
+        const matches = lists.filter((list) => {
+          if (!list.issuer.equals(issuer.subjectName)) return false;
+          if (!identityProfile) return true;
+          // The FNMT leaf CRLs are partitioned. An unscoped list cannot be
+          // selected for a leaf; root ARLs retain their existing semantics.
+          if (target === leaf && (!list.idp || !hasCrlDistributionPoint(list)))
+            return false;
+          try {
+            assertCrlScope(list, target);
+            return true;
+          } catch {
+            return false;
+          }
+        });
         requireValid(matches.length === 1);
         const list = matches[0]!;
         assertCrlScope(list, target);
@@ -374,6 +518,22 @@ export async function assertMixedCustomerCertificate(
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+    if (!identityProfile) return null;
+    const [tbs] = children(leaf.der, readTlv(leaf.der));
+    const policies = extensions(
+      leaf.der,
+      children(leaf.der, tbs!).find((field) => field.tag === contextTag(3)),
+    );
+    const id = readFnmtCitizenIdentity(leaf, policies.get("2.5.29.32"));
+    requireValid(id);
+    if ("commitment" in expected) {
+      const key = mixedIdentityKey(env);
+      requireValid(
+        key &&
+          matchesMixedIdentity(key, expected.scope, id, expected.commitment),
+      );
+    }
+    return id;
   } catch {
     throw new MixedCertificatePolicyError();
   }

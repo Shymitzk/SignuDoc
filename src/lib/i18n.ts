@@ -353,6 +353,13 @@ export const en = {
   "review.mixedRequiredSummary":
     "Mixed signing: the first signer must use AutoFirma; the second signer chooses how to sign.",
   "review.mixedOptIn": "Let each signer choose how to sign",
+  "review.mixedIdentityOption":
+    "Let each signer choose (second signer with verified DNI/NIE)",
+  "review.mixedIdentityLabel": "Second signer's verified DNI/NIE",
+  "review.mixedIdentityHelp":
+    "Enter the 9 characters in uppercase without spaces or dashes. Only the supported FNMT citizen certificate is accepted for AutoFirma. The signed PDF contains the certificate.",
+  "review.mixedIdentityAttest":
+    "I verified that this official DNI/NIE belongs to the second signer using an independent, reliable source.",
   "review.mixedOrder":
     "{first} signs first. Once that signature is accepted, {second} is invited and chooses how to sign.",
   "review.mixedFingerprint":
@@ -900,6 +907,13 @@ export const es: Partial<Record<SignerMessageKey, Message>> = {
   "review.mixedRequiredSummary":
     "Firma mixta: AutoFirma es obligatoria para el primer firmante; el segundo elige cómo firmar.",
   "review.mixedOptIn": "Dejar que cada firmante elija cómo firmar",
+  "review.mixedIdentityOption":
+    "Dejar elegir a cada firmante (segundo con DNI/NIE verificado)",
+  "review.mixedIdentityLabel": "DNI/NIE verificado del segundo firmante",
+  "review.mixedIdentityHelp":
+    "Introduce los 9 caracteres en mayúsculas, sin espacios ni guiones. AutoFirma solo admite el certificado FNMT de ciudadano compatible. El PDF firmado contiene el certificado.",
+  "review.mixedIdentityAttest":
+    "He comprobado con una fuente fiable e independiente que este DNI/NIE oficial pertenece al segundo firmante.",
   "review.mixedOrder":
     "{first} firma primero. Solo cuando se acepte su firma, se invitará a {second} para que elija cómo firmar.",
   "review.mixedFingerprint":

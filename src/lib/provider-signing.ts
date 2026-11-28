@@ -12,6 +12,7 @@ import {
 import { t } from "./i18n.ts";
 import {
   allowMixedSigningWrites,
+  mixedSigningHasChoice,
   type MixedSigningAccountSession,
 } from "./mixed-signing.ts";
 import {
@@ -24,6 +25,8 @@ import {
 import {
   assertMixedCertificateConfiguration,
   assertMixedCustomerCertificate,
+  verifyMixedRecipientCertificate,
+  type VerifiedMixedRecipient,
 } from "./services/mixed-certificate-policy.ts";
 import { findSignatures, fillSignature } from "./services/pdf-incremental.ts";
 import {
@@ -250,9 +253,12 @@ export async function startProviderSigning(
       throw new SigningMutationError(t(locale, "autofirma.notReady"), 503);
     }
   }
-  if (context.mixedSigning?.policy.version === 3) {
+  if (mixedSigningHasChoice(context.mixedSigning?.policy)) {
     try {
-      await assertMixedCertificateConfiguration(env);
+      await assertMixedCertificateConfiguration(
+        env,
+        context.mixedSigning?.policy.version === 4,
+      );
     } catch {
       throw new SigningMutationError(t(locale, "autofirma.notReady"), 503);
     }
@@ -424,7 +430,7 @@ export async function startProviderSigning(
           );
           // Commit the choice and session together, after server preflight.
           // After handoff, failure, cancellation and expiry never undo it.
-          if (context.mixedSigning!.policy.version === 3) {
+          if (mixedSigningHasChoice(context.mixedSigning!.policy)) {
             await tx.query(
               `UPDATE signers SET mixed_certificate_selected = true WHERE id = $1`,
               [signer.id],
@@ -444,7 +450,7 @@ export async function startProviderSigning(
     await storageService.deleteObject(row.revisionKey).catch(() => undefined);
   }
 
-  if (context.mixedSigning?.policy.version === 3) {
+  if (mixedSigningHasChoice(context.mixedSigning?.policy)) {
     const url = new URL(step.redirectUrl);
     url.searchParams.set("lang", context.signer.language ?? "en");
     return { redirectUrl: url.toString() };
@@ -718,7 +724,22 @@ export async function resumeProviderSigning(
 
     const certificateSha256 = sha256Hex(checked.certificate.der);
     const pilotPin = autoFirmaCertificateFingerprint(env);
-    if (mixed) {
+    const identityCommitment =
+      mixed?.role === "customer" && mixed.policy.version === 4
+        ? mixed.policy.customerIdentityCommitment
+        : undefined;
+    let verifiedRecipient: VerifiedMixedRecipient | undefined;
+    if (mixed && identityCommitment) {
+      verifiedRecipient = await verifyMixedRecipientCertificate(
+        checked.certificate,
+        {
+          commitment: identityCommitment,
+          excludedFingerprint: mixed.policy.providerCertificateSha256,
+          scope: { envelopeId: session.envelopeId, signerId: session.signerId },
+        },
+        env,
+      );
+    } else if (mixed) {
       const boundFingerprint =
         mixed.role === "provider"
           ? mixed.policy.providerCertificateSha256
@@ -729,7 +750,10 @@ export async function resumeProviderSigning(
         );
       await assertMixedCustomerCertificate(
         checked.certificate,
-        { certificateSha256: boundFingerprint },
+        {
+          certificateSha256: boundFingerprint,
+          identityProfile: mixed.policy.version === 4,
+        },
         env,
       );
     } else if (provider.id === "autofirma" && certificateSha256 !== pilotPin) {
@@ -740,7 +764,10 @@ export async function resumeProviderSigning(
 
     // The signature has to be the invited signer's own: a signing link
     // passed to someone else does not let them sign in their name.
-    if (!certificateMatchesName(checked.certificate, session.signerName)) {
+    if (
+      !identityCommitment &&
+      !certificateMatchesName(checked.certificate, session.signerName)
+    ) {
       throw new SignerNameError(
         `The certificate is in the name of ${checked.subject}, not ${session.signerName}, who this document was sent to.`,
       );
@@ -791,12 +818,15 @@ export async function resumeProviderSigning(
         mixedAccount,
         providerSignature: {
           baseSha256: session.baseSha256,
+          ...(verifiedRecipient ? { verifiedRecipient } : {}),
           providerId: provider.id,
           evidence: {
             ...(mixed ? { certificateSha256 } : {}),
             certificateIssuer: checked.issuer,
             certificateSerialNumber: checked.serialNumber,
-            certificateSubject: checked.subject,
+            ...(mixed?.policy.version === 4
+              ? {}
+              : { certificateSubject: checked.subject }),
             certificateValidTo: Math.floor(checked.validTo.getTime() / 1000),
             level: session.level,
             method: step.method ?? null,

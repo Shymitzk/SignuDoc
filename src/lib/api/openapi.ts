@@ -303,15 +303,24 @@ export function buildOpenApiDocument(
         MixedSigning: {
           type: "object",
           description:
-            "Only for a separately sent draft. Uses the persisted IDs in signers[].id, not refs. Requires the configured verified provider account and two distinct sequential signers. Defaults delivery to email. Without mode, the first signer must use AutoFirma and signatureLevel defaults to advanced. With each-signer-chooses, omit signatureLevel.",
+            "Only for a separately sent draft. Uses the persisted IDs in signers[].id, not refs. Requires the configured verified provider account and two distinct sequential signers. Defaults delivery to email. Without mode, the first signer must use AutoFirma and signatureLevel defaults to advanced. With either explicit mode, omit signatureLevel.",
           additionalProperties: false,
           required: ["providerSignerId", "customerSignerId"],
+          if: {
+            required: ["mode"],
+            properties: { mode: { const: "verified-recipient" } },
+          },
+          then: {
+            required: ["customerIdentity"],
+            properties: { customerCertificateSha256: false },
+          },
+          else: { properties: { customerIdentity: false } },
           properties: {
             mode: {
               type: "string",
-              const: "each-signer-chooses",
+              enum: ["each-signer-chooses", "verified-recipient"],
               description:
-                "Opt in to explicit signing-time choice for both parties. New v3 sends require MIXED_SIGNING_V3_ISSUANCE=on on the install. Once a signer starts AutoFirma, that turn cannot switch to simple signing.",
+                "Opt in to explicit signing-time choice for both parties. v3 (each-signer-chooses) requires MIXED_SIGNING_V3_ISSUANCE=on; v4 (verified-recipient) requires MIXED_IDENTITY_ISSUANCE=on and the supported FNMT profile. Once a signer starts AutoFirma, that turn cannot switch to simple signing.",
             },
             providerSignerId: {
               type: "string",
@@ -323,6 +332,27 @@ export function buildOpenApiDocument(
               type: "string",
               format: "uuid",
               description: "Second signer's ID, in a later step.",
+            },
+            customerIdentity: {
+              type: "object",
+              writeOnly: true,
+              additionalProperties: false,
+              required: ["spanishId", "verifiedBySender"],
+              properties: {
+                spanishId: {
+                  type: "string",
+                  pattern: "^(?:[0-9]{8}|[XYZ][0-9]{7})[A-Z]$",
+                  minLength: 9,
+                  maxLength: 9,
+                  description:
+                    "DNI/NIE with a valid checksum; only in verified-recipient mode.",
+                },
+                verifiedBySender: {
+                  const: true,
+                  description:
+                    "The sender independently verified that the official DNI/NIE belongs to the second signer.",
+                },
+              },
             },
             customerCertificateSha256: {
               type: "string",

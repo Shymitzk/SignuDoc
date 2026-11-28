@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, sign, X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { commitMixedIdentity } from "../mixed-identity.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -10,6 +12,7 @@ import { contextTag, der, encode } from "./der.ts";
 import {
   assertMixedCustomerCertificate,
   MixedCertificatePolicyError,
+  verifyMixedRecipientCertificate,
 } from "./mixed-certificate-policy.ts";
 import { parseCertificate } from "./pdf-ltv.ts";
 import {
@@ -84,17 +87,17 @@ function issue(
   serial: number,
   extensions: string[],
   dates: string[] = [],
+  subject?: string,
 ) {
   run(
     "req",
     "-new",
     "-newkey",
-    "ec",
-    "-pkeyopt",
-    "ec_paramgen_curve:P-256",
+    ...(subject ? ["rsa:2048"] : ["ec", "-pkeyopt", "ec_paramgen_curve:P-256"]),
     "-nodes",
     "-subj",
-    `/CN=${name.startsWith("intermediate") ? "Intermediate CA" : "Signing customer"}`,
+    subject ??
+      `/CN=${name.startsWith("intermediate") ? "Intermediate CA" : "Signing customer"}`,
     "-keyout",
     `${name}.key`,
     "-out",
@@ -274,6 +277,52 @@ before(() => {
     ["-startdate", time(day), "-enddate", time(2 * day)],
   );
 
+  const citizenExt = [
+    ...leafExt,
+    "keyUsage=critical,digitalSignature",
+    "certificatePolicies=1.3.6.1.4.1.5734.3.10.1,0.4.0.194112.1.0",
+  ];
+  const citizenSubjects = [
+    [
+      "id-dni",
+      "/C=ES/serialNumber=IDCES-00000000T/CN=Unrelated Display Name",
+      citizenExt,
+    ],
+    [
+      "id-nie",
+      "/C=ES/serialNumber=IDCES-X0000000T/CN=Another Display Name",
+      citizenExt,
+    ],
+    [
+      "id-other",
+      "/C=ES/serialNumber=IDCES-00000001R/CN=Unrelated Display Name",
+      citizenExt,
+    ],
+    ["id-cn-only", "/C=ES/CN=IDCES-00000000T", citizenExt],
+    [
+      "id-duplicate",
+      "/C=ES/serialNumber=IDCES-00000000T/serialNumber=IDCES-00000000T/CN=Signing customer",
+      citizenExt,
+    ],
+    [
+      "id-bad-check",
+      "/C=ES/serialNumber=IDCES-00000000R/CN=Signing customer",
+      citizenExt,
+    ],
+    [
+      "id-other-policy",
+      "/C=ES/serialNumber=IDCES-00000000T/CN=Signing customer",
+      [
+        ...leafExt,
+        "keyUsage=critical,digitalSignature",
+        "certificatePolicies=0.4.0.194112.1.0",
+      ],
+    ],
+  ] as const;
+  for (const [index, [name, subject, profile]] of citizenSubjects.entries()) {
+    issue(name, "intermediate", 100 + index, [...profile], [], subject);
+  }
+  run("ca", "-config", "intermediate.cnf", "-revoke", "id-other.pem");
   crl("root", "root");
   crl("root", "scoped-ca", "-crlexts", "scoped_ca");
   crl("intermediate", "old");
@@ -306,6 +355,18 @@ before(() => {
     crl("intermediate", name, "-crlexts", name);
     bundle(`${name}.bundle`, `${name}.crl`, "scoped-ca.crl");
   }
+  bundle(
+    "identity-good.bundle",
+    "scoped_leaf.crl",
+    "wrong_uri.crl",
+    "scoped-ca.crl",
+  );
+  bundle(
+    "identity-duplicate.bundle",
+    "scoped_leaf.crl",
+    "scoped_leaf.crl",
+    "scoped-ca.crl",
+  );
   bundle("current.bundle", "current.crl", "root.crl");
   bundle("duplicate.bundle", "old.crl", "current.crl", "root.crl");
   for (const name of ["stale", "future", "delta", "old"])
@@ -388,6 +449,170 @@ test("accepts the leaf from a checked CMS only with a pinned and current trusted
   });
   const checked = checkSignerSignature(cms, digest, { level: "advanced" });
   await assertMixedCustomerCertificate(checked.certificate, expected, env());
+});
+
+test("verified recipient uses signed subject DNI/NIE, a pinned issuer and the right CRL partition", async () => {
+  const key = Buffer.alloc(32, 77);
+  const scope = {
+    envelopeId: "synthetic-envelope",
+    signerId: "synthetic-recipient",
+  };
+  const config = {
+    ...env(),
+    MIXED_IDENTITY_HMAC_KEY: key.toString("hex"),
+    MIXED_IDENTITY_CRLS_PATH: path("identity-good.bundle"),
+    MIXED_IDENTITY_PROVIDER_CERT_PATH: path("id-dni.pem"),
+  };
+  const bind = (id: string) => ({
+    scope,
+    commitment: commitMixedIdentity(key, scope, id),
+    excludedFingerprint: input("direct").certificate.fingerprint,
+  });
+  const leaf = (name: string) => input(name).certificate;
+  const productionFile = new URL(
+    "./mixed-certificate-policy.ts",
+    import.meta.url,
+  );
+  const syntheticFile = new URL("?synthetic-fnmt-issuer", productionFile);
+  // The production pin is constant, never configured by a request or env.
+  // Load an isolated test copy with only that comparison pointed at our PKI.
+  const hook = registerHooks({
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+      if (url !== syntheticFile.href) return loaded;
+      const source = readFileSync(productionFile, "utf8");
+      const check = "intermediate?.fingerprint === FNMT_USUARIOS_SHA256";
+      assert.ok(source.includes(check));
+      return {
+        ...loaded,
+        source: source.replace(
+          check,
+          `intermediate?.fingerprint === "${leaf("intermediate").fingerprint}"`,
+        ),
+      };
+    },
+  });
+  let synthetic;
+  try {
+    synthetic = (await import(
+      syntheticFile.href
+    )) as typeof import("./mixed-certificate-policy.ts");
+  } finally {
+    hook.deregister();
+  }
+  await assert.rejects(
+    verifyMixedRecipientCertificate(leaf("id-dni"), bind("00000000T"), config),
+  );
+  for (const [name, id] of [
+    ["id-dni", "00000000T"],
+    ["id-nie", "X0000000T"],
+  ] as const) {
+    const certificate = leaf(name);
+    const digest = createHash("sha256")
+      .update("synthetic PDF revision")
+      .digest();
+    const attrs = buildSignedAttributes({
+      certificate: certificate.der,
+      contentDigest: digest,
+    });
+    const cms = assembleSignedData({
+      certificates: [certificate.der],
+      signedAttributes: attrs,
+      signature: sign("sha256", attrs, read(`${name}.key`)),
+      signatureAlgorithm: signatureAlgorithmFor(certificate),
+    });
+    const checked = checkSignerSignature(cms, digest, { level: "advanced" });
+    const proof = await synthetic.verifyMixedRecipientCertificate(
+      checked.certificate,
+      bind(id),
+      config,
+    );
+    assert.ok(
+      synthetic.matchesVerifiedMixedRecipient(
+        proof,
+        scope,
+        bind(id).commitment,
+        certificate.fingerprint,
+      ),
+    );
+    assert.ok(
+      !synthetic.matchesVerifiedMixedRecipient(
+        proof,
+        { ...scope, signerId: "other" },
+        bind(id).commitment,
+        certificate.fingerprint,
+      ),
+    );
+    assert.ok(
+      !synthetic.matchesVerifiedMixedRecipient(
+        proof,
+        scope,
+        bind(id).commitment,
+        leaf("direct").fingerprint,
+      ),
+    );
+    assert.deepEqual(JSON.stringify(proof), "{}");
+  }
+  assert.equal(
+    await synthetic.readMixedProviderSpanishId(
+      leaf("id-dni").fingerprint,
+      config,
+    ),
+    "00000000T",
+  );
+  await assert.rejects(
+    synthetic.readMixedProviderSpanishId(leaf("id-nie").fingerprint, config),
+  );
+  for (const name of [
+    "id-nie",
+    "id-cn-only",
+    "id-duplicate",
+    "id-bad-check",
+    "id-other-policy",
+  ]) {
+    await assert.rejects(
+      synthetic.verifyMixedRecipientCertificate(
+        leaf(name),
+        bind("00000000T"),
+        config,
+      ),
+    );
+  }
+  await assert.rejects(
+    synthetic.verifyMixedRecipientCertificate(
+      leaf("id-other"),
+      bind("00000001R"),
+      config,
+    ),
+  );
+  await assert.rejects(
+    synthetic.verifyMixedRecipientCertificate(
+      leaf("id-dni"),
+      { ...bind("00000000T"), excludedFingerprint: leaf("id-dni").fingerprint },
+      config,
+    ),
+  );
+  await assert.rejects(
+    synthetic.verifyMixedRecipientCertificate(
+      leaf("id-dni"),
+      { ...bind("00000000T"), scope: { ...scope, envelopeId: "other" } },
+      config,
+    ),
+  );
+  for (const bundle of [
+    "wrong_uri.bundle",
+    "current.bundle",
+    "identity-duplicate.bundle",
+    "scoped-intermediate-revoked.bundle",
+  ]) {
+    await assert.rejects(
+      synthetic.verifyMixedRecipientCertificate(
+        leaf("id-dni"),
+        bind("00000000T"),
+        { ...config, MIXED_IDENTITY_CRLS_PATH: path(bundle) },
+      ),
+    );
+  }
 });
 
 test("the same holder name cannot substitute for the pinned DER", async () => {

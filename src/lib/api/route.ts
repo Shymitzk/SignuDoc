@@ -220,6 +220,7 @@ export async function runIdempotently(
   run: (remember: (resourceId: string) => Promise<void>) => Promise<ApiResult>,
   recover?: (resourceId: string) => Promise<ApiResult>,
   limits: AccountLimit[] = [],
+  requestDigest?: string,
 ): Promise<Response> {
   const key = readIdempotencyKey(context.request.headers);
 
@@ -246,7 +247,7 @@ export async function runIdempotently(
   const claim = {
     apiKeyId: context.actor.apiKeyId,
     key,
-    requestHash: hashRequest(route, body),
+    requestHash: requestDigest ?? hashRequest(route, body),
   };
   const previous = await claimIdempotencyKey(claim);
 

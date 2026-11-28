@@ -14,6 +14,7 @@ import pg from "pg";
 
 import { parseAutoFirmaChallenge } from "./autofirma.ts";
 import { createApiKey } from "./api-keys.ts";
+import { commitMixedIdentity } from "./mixed-identity.ts";
 import { replaceDbPoolForTests } from "./db/connection.ts";
 import { openTestDatabase } from "./db/test-database.ts";
 import { ELECTRONIC_RECORDS_DISCLOSURE_VERSION } from "./electronic-records-disclosure.ts";
@@ -924,6 +925,114 @@ for (const method of ["simple", "certificate"] as const) {
   });
 }
 
+test("issued v4 keeps explicit simple choice, DB writer protection and link-only completion", async () => {
+  const draft = await createDraft();
+  const { account, env, providerEmail } = await trustedMixedFixture(draft);
+  setEnv({ ...env, MIXED_IDENTITY_ISSUANCE: "off" });
+  const before = await readdir(path.join(storageDir, "outbox")).catch((): string[] => []);
+  const spanishId = "00000000T";
+  const commitment = commitMixedIdentity(
+    Buffer.alloc(32, 42),
+    { envelopeId: draft.envelopeId, signerId: draft.casey.id },
+    spanishId,
+  );
+  const policy = {
+    ...mixedOptIn(draft),
+    version: 4,
+    customerIdentityCommitment: commitment,
+    providerCertificateSha256: env.AUTOFIRMA_TEST_CERT_SHA256,
+    senderUserId: draft.userId,
+    providerAccountEmail: providerEmail,
+    providerAccountName: draft.riley.name,
+  };
+  // Seed exactly an issued v4 without using a real FNMT person's certificate.
+  // Issuance/return trust is covered separately by the synthetic PKI suite.
+  const tx = await database.connect();
+  try {
+    await tx.query("BEGIN");
+    await tx.query(
+      "SELECT set_config('signudoc.mixed_signing_writer', '4', true)",
+    );
+    await tx.query(
+      `UPDATE envelopes SET status='sent', signature_level='advanced', signature_provider='autofirma', delivery='email', sent_at=$3, mixed_signing_policy=$2 WHERE id=$1`,
+      [draft.envelopeId, policy, Math.floor(Date.now() / 1000)],
+    );
+    await tx.query("UPDATE signers SET status='notified' WHERE id=$1", [
+      draft.riley.id,
+    ]);
+    await tx.query("COMMIT");
+  } finally {
+    await tx.query("ROLLBACK");
+    tx.release();
+  }
+  await assert.rejects(
+    database.query(
+      `SELECT set_config('signudoc.mixed_signing_writer', '3', true); UPDATE signers SET mixed_certificate_selected=true WHERE id='${draft.riley.id}'`,
+    ),
+    /Incompatible mixed signing writer/,
+  );
+  const options = { database, storageService };
+  const first = await linkFor(draft.riley.id, account);
+  const simple = (signer: typeof draft.riley) => ({
+    ...submissionFor(signer),
+    mixedSigningMethod: "simple",
+  });
+  await assert.rejects(
+    submitSigningForToken(first, simple(draft.riley), options),
+    /authorized account/,
+  );
+  await submitSigningForToken(first, simple(draft.riley), {
+    ...options,
+    mixedAccount: account,
+  });
+  const halfway = await mixedStatus(draft);
+  assert.ok(halfway.revision_key);
+  const priorPdf = (await storageService.getObject(halfway.revision_key)).body;
+  const second = await linkFor(draft.casey.id);
+  const payload = await getSigningPayloadForToken(second, { database });
+  assert.equal(payload.state, "ready");
+  assert.deepEqual(payload.mixedSignerChoice, {
+    certificateAvailable: true,
+    certificateSelected: false,
+  });
+  assert.ok(payload.providerSignature?.autoFirma);
+  assert.ok(!JSON.stringify(payload).includes(commitment));
+  await assert.rejects(
+    submitSigningForToken(second, submissionFor(draft.casey), options),
+    SigningMutationError,
+  );
+  await submitSigningForToken(second, simple(draft.casey), options);
+  const completed = await mixedStatus(draft);
+  assert.equal(completed.status, "completed");
+  assert.deepEqual(completed.mixed_signing_policy, policy);
+  const resultPdf = (await storageService.getObject(completed.signed_pdf_key!))
+    .body;
+  assert.deepEqual(resultPdf.subarray(0, priorPdf.length), priorPdf);
+  assert.equal((await verifyAuditChain(draft.envelopeId, database)).ok, true);
+  const audit = (
+    await database.query(
+      "SELECT metadata FROM audit_events WHERE envelope_id=$1",
+      [draft.envelopeId],
+    )
+  ).rows;
+  assert.ok(!JSON.stringify(audit).includes(commitment));
+  const messages = await Promise.all(
+    (await readdir(path.join(storageDir, "outbox")))
+      .filter((name) => !before.includes(name) && name.endsWith(".json"))
+      .map(async (name) =>
+        JSON.parse(
+          await readFile(path.join(storageDir, "outbox", name), "utf8"),
+        ),
+      ),
+  );
+  assert.equal(messages.length, 4); // next invitation, two signer completions, sender completion
+  for (const message of messages) {
+    assert.ok(!message.attachments?.length);
+    assert.ok(!JSON.stringify(message).includes(spanishId));
+    assert.ok(!JSON.stringify(message).includes(commitment));
+  }
+});
+
 for (const firstMethod of ["simple", "certificate"] as const) {
   for (const secondMethod of ["simple", "certificate"] as const) {
     test(`each signer chooses: ${firstMethod} then ${secondMethod} preserves both revisions`, async () => {
@@ -1732,6 +1841,68 @@ async function testMixedApi(choice: boolean) {
       );
     }
     assert.deepEqual(await invitations(), []);
+    const verified = {
+      permittedUseConfirmed: true,
+      mixedSigning: {
+        mode: "verified-recipient",
+        providerSignerId: mixedSigning.providerSignerId,
+        customerSignerId: mixedSigning.customerSignerId,
+        customerIdentity: { spanishId: "00000000T", verifiedBySender: true },
+      },
+    };
+    const v4Idem = `verified-${seed.userId}`;
+    setEnv({
+      MIXED_IDENTITY_ISSUANCE: "off",
+      MIXED_IDENTITY_HMAC_KEY: "7".repeat(64),
+    });
+    for (const [options, status] of [
+      [verified, 503],
+      [
+        {
+          ...verified,
+          mixedSigning: {
+            ...verified.mixedSigning,
+            customerCertificateSha256: mixedSigning.customerCertificateSha256,
+          },
+        },
+        400,
+      ],
+      [
+        {
+          ...verified,
+          mixedSigning: {
+            ...verified.mixedSigning,
+            customerIdentity: {
+              spanishId: "00000000T",
+              verifiedBySender: false,
+            },
+          },
+        },
+        400,
+      ],
+    ] as const) {
+      const refusal = await sendRequest(write, options, v4Idem);
+      assert.equal(refusal.status, status);
+      assert.doesNotMatch(await refusal.text(), /00000000T/);
+    }
+    setEnv({ MIXED_IDENTITY_ISSUANCE: "on" });
+    const unconfigured = await sendRequest(write, verified, v4Idem);
+    assert.equal(unconfigured.status, 503);
+    assert.doesNotMatch(await unconfigured.text(), /00000000T/);
+    assert.equal(
+      (
+        await database.query(
+          "SELECT 1 FROM api_idempotency WHERE idempotency_key = $1",
+          [v4Idem],
+        )
+      ).rowCount,
+      0,
+    );
+    assert.deepEqual(await invitations(), []);
+    setEnv({
+      MIXED_IDENTITY_ISSUANCE: undefined,
+      MIXED_IDENTITY_HMAC_KEY: undefined,
+    });
     const idem = `mixed-${seed.userId}`;
     if (choice) {
       for (const setting of [undefined, "off", "ON"]) {
